@@ -1,18 +1,26 @@
 """기사 중요도 판단.
 
-1순위: Claude API가 후보 기사 전체를 보고 점수/한 줄 요약/선정 이유를 매긴다.
-2순위: 자격 증명이 없거나 API 호출이 실패하면 키워드 가중치로 점수를 매긴다.
+LLM이 후보 기사 전체를 보고 점수/한 줄 요약/선정 이유를 매긴다.
+- 제공자 선택: GEMINI_API_KEY가 있으면 Gemini(무료 티어), 없고 ANTHROPIC_API_KEY가 있으면 Claude
+- 배치 단위로 실패를 격리: 일부 배치가 실패하면 그 기사들만 키워드 점수로 채운다
+- 키가 없거나 모든 배치가 실패하면 전부 키워드 가중치로 점수를 매긴다
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Callable
 
 import anthropic
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
-from .config import CATEGORIES, has_claude_credentials
+from .config import CATEGORIES, has_claude_credentials, has_gemini_credentials
 from .fetcher import Article
 
 log = logging.getLogger(__name__)
@@ -73,7 +81,7 @@ def _top_per_category(articles: list[Article], top_n: int) -> list[Article]:
 
 
 # ---------------------------------------------------------------------------
-# Claude 랭킹
+# LLM 랭킹 (공통)
 # ---------------------------------------------------------------------------
 SYSTEM_PROMPT = """당신은 한국의 IT/보안 실무자를 위한 아침 뉴스 브리핑 편집자입니다.
 후보 기사 목록을 보고, 실무자가 오늘 아침 꼭 알아야 할 기사를 고릅니다.
@@ -86,7 +94,8 @@ SYSTEM_PROMPT = """당신은 한국의 IT/보안 실무자를 위한 아침 뉴�
 - 같은 사건을 다룬 기사가 여러 개면 가장 정보가 많은 하나만 높게 평가하고 나머지는 낮게 줍니다.
 
 각 기사에 대해 0~10 점수(10이 가장 중요), 한국어 한 줄 요약(80자 이내),
-선정/비선정 이유(40자 이내), 핵심 태그 1~3개를 반환하세요. 입력의 모든 기사를 빠짐없이 평가합니다."""
+선정/비선정 이유(40자 이내), 핵심 태그 1~3개를 반환하세요. 입력의 모든 기사를 빠짐없이 평가하고,
+id는 입력값을 그대로 돌려줍니다."""
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -111,83 +120,162 @@ OUTPUT_SCHEMA = {
     "additionalProperties": False,
 }
 
-# 한 번의 요청에 보낼 최대 기사 수 (출력이 너무 길어지지 않도록 나눠서 보냄)
-BATCH_SIZE = 60
+
+class FatalProviderError(RuntimeError):
+    """인증 실패처럼 남은 배치를 더 시도해도 소용없는 오류."""
+
+
+@dataclass
+class Provider:
+    name: str  # news.json의 method 값 ("gemini" / "claude")
+    batch_size: int  # 한 요청에 보낼 기사 수
+    rank_batch: Callable[[list[Article]], dict[str, dict]]
 
 
 def _format_batch(articles: list[Article]) -> str:
-    lines = []
-    for a in articles:
-        lines.append(
-            json.dumps(
-                {
-                    "id": a.id,
-                    "category": a.category,
-                    "source": a.source,
-                    "published": a.published,
-                    "title": a.title,
-                    "snippet": a.snippet,
-                },
-                ensure_ascii=False,
-            )
+    lines = [
+        json.dumps(
+            {
+                "id": a.id,
+                "category": a.category,
+                "source": a.source,
+                "published": a.published,
+                "title": a.title,
+                "snippet": a.snippet,
+            },
+            ensure_ascii=False,
         )
+        for a in articles
+    ]
     return "후보 기사 (JSON Lines):\n" + "\n".join(lines)
 
 
-def _rank_batch(client: anthropic.Anthropic, model: str, batch: list[Article]) -> dict[str, dict]:
-    response = client.beta.messages.create(
-        model=model,
-        max_tokens=16000,
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-        system=SYSTEM_PROMPT,
-        output_config={
-            "effort": "medium",
-            "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
-        },
-        messages=[{"role": "user", "content": _format_batch(batch)}],
-    )
-    if response.stop_reason == "refusal":
-        raise RuntimeError(f"Claude가 요청을 거절했습니다: {response.stop_details}")
-    if response.stop_reason == "max_tokens":
-        raise RuntimeError("응답이 max_tokens에서 잘렸습니다")
-    text = next(b.text for b in response.content if b.type == "text")
+def _parse_items(text: str) -> dict[str, dict]:
     return {item["id"]: item for item in json.loads(text)["items"]}
 
 
-def rank_with_claude(articles: list[Article], top_n: int, model: str) -> list[Article]:
-    client = anthropic.Anthropic()
+def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) -> list[Article] | None:
+    """LLM으로 랭킹. 한 배치도 성공하지 못하면 None."""
     results: dict[str, dict] = {}
-    for i in range(0, len(articles), BATCH_SIZE):
-        results.update(_rank_batch(client, model, articles[i : i + BATCH_SIZE]))
+    for i in range(0, len(articles), provider.batch_size):
+        batch = articles[i : i + provider.batch_size]
+        try:
+            results.update(provider.rank_batch(batch))
+        except FatalProviderError as exc:
+            log.error("%s: %s", provider.name, exc)
+            break
+        except Exception as exc:  # 배치 하나의 실패는 그 배치만 키워드로 대체
+            log.error("%s 배치 %d 실패 (%s): %s", provider.name, i // provider.batch_size + 1, type(exc).__name__, exc)
+    if not results:
+        return None
+    missing = 0
     for a in articles:
         item = results.get(a.id)
         if item:
             a.score = float(item["score"])
             a.summary = item["summary"]
             a.reason = item["reason"]
-            a.tags = item["tags"][:3]
-        else:  # 모델이 빠뜨린 기사는 키워드 점수로 채운다
+            a.tags = list(item["tags"])[:3]
+        else:  # 모델이 빠뜨렸거나 실패한 배치의 기사는 키워드 점수로 채운다
+            missing += 1
             a.score, a.tags = keyword_score(a)
             a.summary = a.snippet[:160]
+            a.reason = "키워드 기반 점수"
+    log.info("%s 랭킹: %d건 평가, %d건 키워드 대체", provider.name, len(articles) - missing, missing)
     return _top_per_category(articles, top_n)
 
 
-def rank(articles: list[Article], top_n: int, model: str) -> tuple[list[Article], str]:
+# ---------------------------------------------------------------------------
+# Gemini (무료 티어)
+# ---------------------------------------------------------------------------
+def gemini_provider(models: list[str]) -> Provider:
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    config = genai_types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_json_schema=OUTPUT_SCHEMA,
+        max_output_tokens=32768,
+    )
+
+    def rank_batch(batch: list[Article]) -> dict[str, dict]:
+        # 모델 목록을 순서대로 시도: 모델이 없거나(404) 무료 한도 초과(429)면 다음 모델로
+        last_exc: Exception | None = None
+        for model in models:
+            try:
+                resp = client.models.generate_content(model=model, contents=_format_batch(batch), config=config)
+            except genai_errors.ClientError as exc:
+                if exc.code in (401, 403) or (exc.code == 400 and "API key" in str(exc)):
+                    raise FatalProviderError(f"Gemini 인증 실패 - GEMINI_API_KEY를 확인하세요 ({exc.code})") from exc
+                if exc.code in (404, 429):
+                    log.warning("Gemini %s 사용 불가 (%s), 다음 모델 시도", model, exc.code)
+                    last_exc = exc
+                    continue
+                raise
+            finish = resp.candidates[0].finish_reason if resp.candidates else None
+            if not resp.text:
+                raise RuntimeError(f"Gemini 빈 응답 (finish_reason={finish})")
+            if finish == genai_types.FinishReason.MAX_TOKENS:
+                raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
+            log.info("Gemini %s: %d건 처리", model, len(batch))
+            return _parse_items(resp.text)
+        raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
+
+    return Provider(name="gemini", batch_size=100, rank_batch=rank_batch)
+
+
+# ---------------------------------------------------------------------------
+# Claude
+# ---------------------------------------------------------------------------
+def claude_provider(model: str) -> Provider:
+    client = anthropic.Anthropic()
+
+    def rank_batch(batch: list[Article]) -> dict[str, dict]:
+        try:
+            response = client.beta.messages.create(
+                model=model,
+                max_tokens=16000,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                system=SYSTEM_PROMPT,
+                output_config={
+                    "effort": "medium",
+                    "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
+                },
+                messages=[{"role": "user", "content": _format_batch(batch)}],
+            )
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+            raise FatalProviderError("Claude 인증 실패 - ANTHROPIC_API_KEY를 확인하세요") from exc
+        if response.stop_reason == "refusal":
+            raise RuntimeError(f"Claude가 요청을 거절했습니다: {response.stop_details}")
+        if response.stop_reason == "max_tokens":
+            raise RuntimeError("응답이 max_tokens에서 잘렸습니다")
+        text = next(b.text for b in response.content if b.type == "text")
+        return _parse_items(text)
+
+    return Provider(name="claude", batch_size=60, rank_batch=rank_batch)
+
+
+# ---------------------------------------------------------------------------
+# 진입점
+# ---------------------------------------------------------------------------
+def select_provider(claude_model: str, gemini_models: list[str]) -> Provider | None:
+    if has_gemini_credentials():
+        return gemini_provider(gemini_models)
+    if has_claude_credentials():
+        return claude_provider(claude_model)
+    return None
+
+
+def rank(
+    articles: list[Article], top_n: int, claude_model: str, gemini_models: list[str]
+) -> tuple[list[Article], str]:
     """(선별된 기사, 사용한 방식) 반환."""
     if not articles:
         return [], "none"
-    if has_claude_credentials():
-        try:
-            return rank_with_claude(articles, top_n, model), "claude"
-        except anthropic.AuthenticationError:
-            log.error("Claude 인증 실패 - ANTHROPIC_API_KEY를 확인하세요. 키워드 방식으로 대체합니다.")
-        except anthropic.RateLimitError:
-            log.error("Claude 요청 한도 초과. 키워드 방식으로 대체합니다.")
-        except anthropic.APIStatusError as exc:
-            log.error("Claude API 오류 (%s): %s. 키워드 방식으로 대체합니다.", exc.status_code, exc.message)
-        except anthropic.APIConnectionError:
-            log.error("Claude API 연결 실패. 키워드 방식으로 대체합니다.")
-        except (RuntimeError, json.JSONDecodeError, KeyError, StopIteration) as exc:
-            log.error("Claude 응답 처리 실패: %s. 키워드 방식으로 대체합니다.", exc)
+    provider = select_provider(claude_model, gemini_models)
+    if provider:
+        ranked = rank_with_provider(articles, top_n, provider)
+        if ranked is not None:
+            return ranked, provider.name
+        log.error("%s 랭킹 전체 실패. 키워드 방식으로 대체합니다.", provider.name)
     return rank_with_keywords(articles, top_n), "keywords"

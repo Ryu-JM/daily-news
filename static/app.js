@@ -104,7 +104,7 @@ async function load() {
       }
     }
     state.articles = data.articles || [];
-    const method = data.method === "claude" ? "Claude 선별" : data.method === "keywords" ? "키워드 선별" : "";
+    const method = { gemini: "Gemini 선별", claude: "Claude 선별", keywords: "키워드 선별" }[data.method] || "";
     const failed = Object.keys(data.feed_errors || {}).length;
     metaEl.textContent = [
       `업데이트 ${formatDateTime(data.fetched_at)}`,

@@ -29,6 +29,8 @@ jobs:
       - name: Fetch, rank, build site
         run: python -m app.build_static
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TIMEZONE: Asia/Seoul
           DAILY_FETCH_HOUR: "8"

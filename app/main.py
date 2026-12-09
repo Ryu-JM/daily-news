@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import ROOT, has_claude_credentials, load_settings
+from .config import ROOT, has_claude_credentials, has_gemini_credentials, load_settings
 from .service import NewsService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -50,8 +50,8 @@ async def lifespan(_: FastAPI):
     )
     scheduler.start()
     log.info("매일 %02d:%02d (%s)에 자동 수집", settings.daily_hour, settings.daily_minute, settings.timezone)
-    if not has_claude_credentials():
-        log.warning("ANTHROPIC_API_KEY가 없어 키워드 기반 점수로 동작합니다.")
+    if not (has_gemini_credentials() or has_claude_credentials()):
+        log.warning("LLM API 키(GEMINI_API_KEY / ANTHROPIC_API_KEY)가 없어 키워드 기반 점수로 동작합니다.")
     if _is_stale():
         service.refresh_in_background()
     yield

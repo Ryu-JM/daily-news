@@ -46,7 +46,9 @@ class NewsService:
             feeds = load_feeds(self.settings.feeds_file)
             result = fetch_all(feeds, self.settings.lookback_hours)
             log.info("후보 기사 %d건 수집 (실패 피드 %d개)", len(result.articles), len(result.errors))
-            selected, method = rank(result.articles, self.settings.top_n, self.settings.model)
+            selected, method = rank(
+                result.articles, self.settings.top_n, self.settings.model, self.settings.gemini_models
+            )
             self._save(
                 {
                     "fetched_at": started.isoformat(),

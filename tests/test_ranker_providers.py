@@ -1,0 +1,110 @@
+from types import SimpleNamespace
+
+import pytest
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+
+from app import ranker
+from app.config import DEFAULT_GEMINI_MODELS, load_settings
+from tests.test_pipeline import art
+
+
+def items_for(batch, score=7.0):
+    return {a.id: {"id": a.id, "score": score, "summary": f"요약 {a.id}", "reason": "r", "tags": ["t1", "t2", "t3", "t4"]} for a in batch}
+
+
+def make_articles(n):
+    return [art(f"s{i}", f"security {i}") for i in range(n)] + [art(f"i{i}", f"it {i}", cat="it") for i in range(n)]
+
+
+def test_partial_batch_failure_falls_back_per_article():
+    calls = []
+
+    def rank_batch(batch):
+        calls.append(len(batch))
+        if len(calls) == 2:
+            raise RuntimeError("boom")
+        return items_for(batch)
+
+    arts = make_articles(3)  # 6건, 배치 2건씩 → 3배치 중 1개 실패
+    ranked = ranker.rank_with_provider(arts, top_n=10, provider=ranker.Provider("gemini", 2, rank_batch))
+    assert calls == [2, 2, 2]
+    llm = [a for a in ranked if a.summary.startswith("요약")]
+    assert len(llm) == 4
+    assert all(len(a.tags) <= 3 for a in ranked)
+    assert sum(a.reason == "키워드 기반 점수" for a in ranked) == 2
+
+
+def test_fatal_error_stops_and_returns_none():
+    calls = []
+
+    def rank_batch(batch):
+        calls.append(1)
+        raise ranker.FatalProviderError("bad key")
+
+    assert ranker.rank_with_provider(make_articles(3), 10, ranker.Provider("gemini", 2, rank_batch)) is None
+    assert len(calls) == 1
+
+
+def test_rank_uses_keywords_without_keys(monkeypatch):
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    _, method = ranker.rank(make_articles(2), 5, "claude-opus-5-5", ["m"])
+    assert method == "keywords"
+
+
+def test_gemini_preferred_over_claude(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    assert ranker.select_provider("claude-opus-5-5", ["m"]).name == "gemini"
+
+
+def test_empty_gemini_model_env_uses_default(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "")  # Actions에서 vars 미설정 시 빈 문자열
+    assert load_settings().gemini_models == DEFAULT_GEMINI_MODELS.split(",")
+
+
+class FakeModels:
+    def __init__(self, behaviours):
+        self.behaviours = behaviours
+        self.tried = []
+
+    def generate_content(self, model, contents, config):
+        self.tried.append(model)
+        b = self.behaviours[model]
+        if isinstance(b, int):
+            raise genai_errors.ClientError(b, {"error": {"code": b, "message": "x", "status": "X"}})
+        return b
+
+
+def fake_response(text, finish=genai_types.FinishReason.STOP):
+    return SimpleNamespace(text=text, candidates=[SimpleNamespace(finish_reason=finish)])
+
+
+def patch_client(monkeypatch, behaviours):
+    models = FakeModels(behaviours)
+    monkeypatch.setattr(ranker.genai, "Client", lambda api_key=None: SimpleNamespace(models=models))
+    return models
+
+
+def test_gemini_falls_through_to_next_model_on_quota(monkeypatch):
+    batch = make_articles(1)
+    payload = '{"items": [%s]}' % ",".join(
+        '{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}' % a.id for a in batch
+    )
+    models = patch_client(monkeypatch, {"a": 429, "b": fake_response(payload)})
+    result = ranker.gemini_provider(["a", "b"]).rank_batch(batch)
+    assert models.tried == ["a", "b"]
+    assert set(result) == {a.id for a in batch}
+
+
+def test_gemini_auth_error_is_fatal(monkeypatch):
+    patch_client(monkeypatch, {"a": 403})
+    with pytest.raises(ranker.FatalProviderError):
+        ranker.gemini_provider(["a"]).rank_batch(make_articles(1))
+
+
+def test_gemini_truncated_response_raises(monkeypatch):
+    patch_client(monkeypatch, {"a": fake_response('{"items": []}', genai_types.FinishReason.MAX_TOKENS)})
+    with pytest.raises(RuntimeError):
+        ranker.gemini_provider(["a"]).rank_batch(make_articles(1))
