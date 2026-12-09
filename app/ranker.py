@@ -203,6 +203,7 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
 # Gemini (무료 티어)
 # ---------------------------------------------------------------------------
 GEMINI_TIMEOUT_MS = 120_000
+MIN_COVERAGE = 0.8  # 배치 기사 중 이 비율 이상 평가해야 성공으로 인정
 GEMINI_TOTAL_BUDGET_S = 300  # 폰 새로고침 대기(8분) 안에 끝나도록
 _FLASH_RE = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$")
 
@@ -274,6 +275,7 @@ def gemini_provider(models: list[str]) -> Provider:
     def rank_batch(batch: list[Article]) -> dict[str, dict]:
         # 후보 모델을 순서대로 시도. 없음(404)/한도(429)/과부하(5xx)/시간 초과면 다음 모델로
         last_exc: Exception | None = None
+        best: dict[str, dict] | None = None
         for model in candidates():
             if time.monotonic() > state["deadline"]:
                 raise RuntimeError(f"Gemini 전체 시간 예산({GEMINI_TOTAL_BUDGET_S}초) 초과")
@@ -304,8 +306,15 @@ def gemini_provider(models: list[str]) -> Provider:
                     getattr(usage, "candidates_token_count", "?"),
                     getattr(usage, "thoughts_token_count", "?"),
                 )
-                return _parse_items(resp.text)
-            code = getattr(last_exc, "code", None) or type(last_exc).__name__
+                items = _parse_items(resp.text)
+                covered = len(items.keys() & {a.id for a in batch})
+                if covered >= len(batch) * MIN_COVERAGE:
+                    return items
+                # 가벼운 모델은 기사를 빠뜨리기도 한다. 다른 모델로 다시 시도하되 결과는 보관
+                if best is None or len(items) > len(best):
+                    best = items
+                last_exc = RuntimeError(f"응답 누락 ({covered}/{len(batch)}건만 평가)")
+            code = getattr(last_exc, "code", None) or str(last_exc)
             log.warning("Gemini %s 실패 (%s, %.0f초), 다음 모델 시도", model, code, time.monotonic() - started)
             # 없는 모델은 제외, 일시 실패한 모델은 다음 배치에서 뒤로 미룬다
             with lock:  # 배치가 병렬로 돌므로 후보 목록 수정은 잠금 안에서
@@ -313,9 +322,11 @@ def gemini_provider(models: list[str]) -> Provider:
                     state["models"].remove(model)
                     if code != 404:
                         state["models"].append(model)
+        if best:
+            return best
         raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
 
-    return Provider(name="gemini", batch_size=50, rank_batch=rank_batch, concurrency=3)
+    return Provider(name="gemini", batch_size=25, rank_batch=rank_batch, concurrency=3)
 
 
 # ---------------------------------------------------------------------------

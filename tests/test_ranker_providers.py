@@ -135,7 +135,9 @@ def test_gemini_auto_discovers_flash_models(monkeypatch):
 
 def test_gemini_server_error_falls_through_and_demotes(monkeypatch):
     batch = make_articles(1)
-    payload = '{"items": [{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}]}' % batch[0].id
+    payload = '{"items": [%s]}' % ",".join(
+        '{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}' % a.id for a in batch
+    )
     models = patch_client(monkeypatch, {"a": 0, "b": fake_response(payload)})
 
     def generate_content(model, contents, config):
@@ -165,3 +167,21 @@ def test_english_articles_get_korean_title(monkeypatch):
     ranker.rank_with_provider([en, ko], 10, ranker.Provider("gemini", 10, rank_batch))
     assert en.title_ko == "번역 제목"
     assert ko.title_ko == ""  # 한국어 기사는 원래 제목 그대로 사용
+
+
+def test_gemini_incomplete_response_tries_next_model(monkeypatch):
+    batch = make_articles(5)  # 10건
+    def payload(arts):
+        return '{"items": [%s]}' % ",".join(
+            '{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}' % a.id for a in arts)
+    models = patch_client(monkeypatch, {"a": fake_response(payload(batch[:3])), "b": fake_response(payload(batch))})
+    result = ranker.gemini_provider(["a", "b"]).rank_batch(batch)
+    assert models.tried == ["a", "b"]
+    assert len(result) == 10
+
+
+def test_gemini_keeps_partial_result_when_all_models_incomplete(monkeypatch):
+    batch = make_articles(5)
+    partial = '{"items": [{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}]}' % batch[0].id
+    patch_client(monkeypatch, {"a": fake_response(partial)})
+    assert list(ranker.gemini_provider(["a"]).rank_batch(batch)) == [batch[0].id]
