@@ -83,7 +83,7 @@ def fake_response(text, finish=genai_types.FinishReason.STOP):
 
 def patch_client(monkeypatch, behaviours):
     models = FakeModels(behaviours)
-    monkeypatch.setattr(ranker.genai, "Client", lambda api_key=None: SimpleNamespace(models=models))
+    monkeypatch.setattr(ranker.genai, "Client", lambda api_key=None, **kw: SimpleNamespace(models=models))
     return models
 
 

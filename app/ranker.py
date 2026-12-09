@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
@@ -188,6 +189,7 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
 # ---------------------------------------------------------------------------
 # Gemini (무료 티어)
 # ---------------------------------------------------------------------------
+GEMINI_TIMEOUT_MS = 90_000
 _FLASH_RE = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$")
 
 
@@ -217,7 +219,13 @@ def _resolve_gemini_models(client, preferred: list[str]) -> list[str]:
 
 
 def gemini_provider(models: list[str]) -> Provider:
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+        # 요청이 무한정 걸리지 않도록 90초 제한, SDK 자체 재시도는 끄고 모델 전환으로 대응
+        http_options=genai_types.HttpOptions(
+            timeout=GEMINI_TIMEOUT_MS, retry_options=genai_types.HttpRetryOptions(attempts=1)
+        ),
+    )
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         response_mime_type="application/json",
@@ -237,6 +245,7 @@ def gemini_provider(models: list[str]) -> Provider:
         # 후보 모델을 순서대로 시도: 모델이 없거나(404) 무료 한도 초과(429)면 다음 모델로
         last_exc: Exception | None = None
         for model in list(candidates()):
+            started = time.monotonic()
             try:
                 resp = client.models.generate_content(model=model, contents=_format_batch(batch), config=config)
             except genai_errors.ClientError as exc:
@@ -254,7 +263,7 @@ def gemini_provider(models: list[str]) -> Provider:
                 raise RuntimeError(f"Gemini 빈 응답 (finish_reason={finish})")
             if finish == genai_types.FinishReason.MAX_TOKENS:
                 raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
-            log.info("Gemini %s: %d건 처리", model, len(batch))
+            log.info("Gemini %s: %d건 처리 (%.0f초)", model, len(batch), time.monotonic() - started)
             return _parse_items(resp.text)
         raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
 
