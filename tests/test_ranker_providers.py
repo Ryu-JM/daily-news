@@ -18,7 +18,7 @@ def make_articles(n):
     return [art(f"s{i}", f"security {i}") for i in range(n)] + [art(f"i{i}", f"it {i}", cat="it") for i in range(n)]
 
 
-def test_partial_batch_failure_falls_back_per_article():
+def test_failed_batch_is_retried_once():
     calls = []
 
     def rank_batch(batch):
@@ -27,9 +27,24 @@ def test_partial_batch_failure_falls_back_per_article():
             raise RuntimeError("boom")
         return items_for(batch)
 
-    arts = make_articles(3)  # 6건, 배치 2건씩 → 3배치 중 1개 실패
+    arts = make_articles(3)  # 6건, 배치 2건씩 → 3배치 중 1개 실패 → 재시도 성공
     ranked = ranker.rank_with_provider(arts, top_n=10, provider=ranker.Provider("gemini", 2, rank_batch))
-    assert calls == [2, 2, 2]
+    assert calls == [2, 2, 2, 2]
+    assert not any(a.reason == "키워드 기반 점수" for a in ranked)
+
+
+def test_partial_batch_failure_falls_back_per_article():
+    calls = []
+
+    def rank_batch(batch):
+        calls.append(len(batch))
+        if len(calls) in (2, 4):  # 두 번째 배치와 재시도 모두 실패
+            raise RuntimeError("boom")
+        return items_for(batch)
+
+    arts = make_articles(3)
+    ranked = ranker.rank_with_provider(arts, top_n=10, provider=ranker.Provider("gemini", 2, rank_batch))
+    assert calls == [2, 2, 2, 2]
     llm = [a for a in ranked if a.summary.startswith("요약")]
     assert len(llm) == 4
     assert all(len(a.tags) <= 3 for a in ranked)

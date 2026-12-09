@@ -180,6 +180,19 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
                 log.error("%s 배치 %d 실패 (%s): %s", provider.name, n, type(exc).__name__, exc)
     if not results:
         return None
+
+    # 실패/누락 기사 재시도: 일시적 과부하가 대부분이라 한 번 더 보내면 대개 성공한다.
+    # 화면에 오를 가능성이 큰(키워드 점수 높은) 기사부터 한 배치만 다시 보낸다
+    retry = [a for a in articles if a.id not in results]
+    if retry:
+        retry = sorted(retry, key=lambda a: keyword_score(a)[0], reverse=True)[: provider.batch_size]
+        try:
+            got = provider.rank_batch(retry)
+            results.update(got)
+            log.info("%s 재시도: %d건 중 %d건 평가", provider.name, len(retry), len(got.keys() & {a.id for a in retry}))
+        except Exception as exc:  # noqa: BLE001 - 재시도 실패 시 키워드 점수 유지
+            log.warning("%s 재시도 실패 (%s): %s", provider.name, type(exc).__name__, exc)
+
     missing = 0
     for a in articles:
         item = results.get(a.id)
