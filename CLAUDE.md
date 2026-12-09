@@ -12,6 +12,14 @@
 - `feeds.json` — 피드 목록(`it` / `security`). 피드 추가·삭제는 여기서만
 - 설정은 `.env` (`.env.example` 참고). 비밀값은 `.env`에만 둔다
 
+## 배포 (서버 없음, 실사용 경로)
+- 저장소 `Ryu-JM/daily-news` (공개) → https://ryu-jm.github.io/daily-news/
+- `.github/workflows/news.yml`: 매일 22:40 UTC(07:40 KST) + `workflow_dispatch` → 테스트 → `python -m app.build_static` → Pages 배포
+- `app/build_static.py`가 `site/`에 정적 사이트 생성, `index.html`의 `window.NEWS_CONFIG`를 static 모드로 치환
+- static 모드에서 새로고침 버튼은 폰에 저장된 GitHub fine-grained 토큰으로 워크플로를 dispatch하고 `news.json`의 `fetched_at` 변경을 폴링
+- Claude 키는 저장소 Secret `ANTHROPIC_API_KEY` (없으면 키워드 폴백)
+- 프론트엔드 경로는 반드시 상대 경로 유지 (Pages는 `/daily-news/` 하위에서 서빙)
+
 ## 명령
 - 실행: `run.bat` (최초 실행 시 `.venv` 생성 + 의존성 설치) → http://127.0.0.1:8000
 - 테스트: `.venv\Scripts\python -m pytest -q`
