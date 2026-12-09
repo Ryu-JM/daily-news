@@ -108,3 +108,25 @@ def test_gemini_truncated_response_raises(monkeypatch):
     patch_client(monkeypatch, {"a": fake_response('{"items": []}', genai_types.FinishReason.MAX_TOKENS)})
     with pytest.raises(RuntimeError):
         ranker.gemini_provider(["a"]).rank_batch(make_articles(1))
+
+
+def test_gemini_auto_discovers_flash_models(monkeypatch):
+    batch = make_articles(1)
+    payload = '{"items": [%s]}' % ",".join(
+        '{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}' % a.id for a in batch
+    )
+    models = patch_client(monkeypatch, {
+        "gemini-3.0-flash": 429,
+        "gemini-2.5-flash": fake_response(payload),
+    })
+    listed = ["gemini-2.5-flash", "gemini-3.0-flash-lite", "gemini-3.0-flash", "gemini-3.0-pro",
+              "gemini-3.0-flash-preview-09", "text-embedding-004"]
+    models.list = lambda: [
+        SimpleNamespace(name=f"models/{n}",
+                        supported_actions=["embedContent"] if "embedding" in n else ["generateContent"])
+        for n in listed
+    ]
+    provider = ranker.gemini_provider(["gemini-flash-latest"])  # 존재하지 않는 설정 모델
+    result = provider.rank_batch(batch)
+    assert models.tried == ["gemini-3.0-flash", "gemini-2.5-flash"]
+    assert set(result) == {a.id for a in batch}

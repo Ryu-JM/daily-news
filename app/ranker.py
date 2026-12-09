@@ -188,6 +188,34 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
 # ---------------------------------------------------------------------------
 # Gemini (무료 티어)
 # ---------------------------------------------------------------------------
+_FLASH_RE = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$")
+
+
+def _resolve_gemini_models(client, preferred: list[str]) -> list[str]:
+    """설정된 모델 중 실제로 있는 것 + 자동 탐지한 최신 정식 Flash 모델 순서로 후보를 만든다.
+
+    Gemini 모델 이름은 자주 바뀌므로 ListModels로 확인한다. 목록 조회가 실패하면 설정값을 그대로 쓴다.
+    """
+    try:
+        available = {
+            m.name.removeprefix("models/")
+            for m in client.models.list()
+            if m.name and "generateContent" in (m.supported_actions or [])
+        }
+    except Exception as exc:  # noqa: BLE001 - 목록 조회 실패 시 설정값으로 진행
+        log.warning("Gemini 모델 목록 조회 실패 (%s), 설정된 모델로 진행", exc)
+        return list(preferred)
+
+    def flash_order(name: str):
+        mt = _FLASH_RE.match(name)
+        return (bool(mt.group(2)), -float(mt.group(1)))  # 일반 Flash 먼저, 최신 버전 먼저
+
+    auto = sorted((m for m in available if _FLASH_RE.match(m)), key=flash_order)
+    result = [m for m in preferred if m in available]
+    result += [m for m in auto if m not in result]
+    return result
+
+
 def gemini_provider(models: list[str]) -> Provider:
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
     config = genai_types.GenerateContentConfig(
@@ -197,10 +225,18 @@ def gemini_provider(models: list[str]) -> Provider:
         max_output_tokens=32768,
     )
 
+    state: dict[str, list[str]] = {}
+
+    def candidates() -> list[str]:
+        if "models" not in state:
+            state["models"] = _resolve_gemini_models(client, models)
+            log.info("Gemini 후보 모델: %s", ", ".join(state["models"]) or "(없음)")
+        return state["models"]
+
     def rank_batch(batch: list[Article]) -> dict[str, dict]:
-        # 모델 목록을 순서대로 시도: 모델이 없거나(404) 무료 한도 초과(429)면 다음 모델로
+        # 후보 모델을 순서대로 시도: 모델이 없거나(404) 무료 한도 초과(429)면 다음 모델로
         last_exc: Exception | None = None
-        for model in models:
+        for model in list(candidates()):
             try:
                 resp = client.models.generate_content(model=model, contents=_format_batch(batch), config=config)
             except genai_errors.ClientError as exc:
@@ -208,6 +244,8 @@ def gemini_provider(models: list[str]) -> Provider:
                     raise FatalProviderError(f"Gemini 인증 실패 - GEMINI_API_KEY를 확인하세요 ({exc.code})") from exc
                 if exc.code in (404, 429):
                     log.warning("Gemini %s 사용 불가 (%s), 다음 모델 시도", model, exc.code)
+                    if exc.code == 404:  # 없는 모델은 다음 배치에서 다시 시도하지 않음
+                        state["models"].remove(model)
                     last_exc = exc
                     continue
                 raise
