@@ -1,0 +1,18 @@
+{
+  "it": [
+    {"name": "GeekNews", "url": "https://news.hada.io/rss/news"},
+    {"name": "ZDNet Korea", "url": "https://feeds.feedburner.com/zdkorea"},
+    {"name": "Hacker News", "url": "https://hnrss.org/frontpage?points=150"},
+    {"name": "TechCrunch", "url": "https://techcrunch.com/feed/"},
+    {"name": "The Verge", "url": "https://www.theverge.com/rss/index.xml"},
+    {"name": "Ars Technica", "url": "https://feeds.arstechnica.com/arstechnica/index"}
+  ],
+  "security": [
+    {"name": "보안뉴스", "url": "https://www.boannews.com/rss/allArticle.xml"},
+    {"name": "데일리시큐", "url": "https://www.dailysecu.com/rss/allArticle.xml"},
+    {"name": "The Hacker News", "url": "https://feeds.feedburner.com/TheHackersNews"},
+    {"name": "BleepingComputer", "url": "https://www.bleepingcomputer.com/feed/"},
+    {"name": "Krebs on Security", "url": "https://krebsonsecurity.com/feed/"},
+    {"name": "SANS ISC", "url": "https://isc.sans.edu/rssfeed_full.xml"}
+  ]
+}

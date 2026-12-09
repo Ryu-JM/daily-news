@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(.venv\\Scripts\\python -m pytest*)",
+      "PowerShell(.venv\\Scripts\\python.exe -m pytest*)",
+      "PowerShell(.venv\\Scripts\\python -m pip install*)",
+      "PowerShell(.venv\\Scripts\\python.exe -m pip install*)",
+      "PowerShell(.venv\\Scripts\\python -m app.main*)",
+      "PowerShell(.venv\\Scripts\\python.exe -m app.main*)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Edit(./.env)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .claude/hooks/run-tests.ps1",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

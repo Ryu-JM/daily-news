@@ -1,0 +1,209 @@
+const listEl = document.getElementById("list");
+const metaEl = document.getElementById("meta");
+const refreshBtn = document.getElementById("refresh");
+const tpl = document.getElementById("card-tpl");
+const VISITED_KEY = "visited-articles";
+
+let state = { articles: [], category: "all" };
+let pollTimer = null;
+
+const visited = new Set(JSON.parse(localStorage.getItem(VISITED_KEY) || "[]"));
+
+function relativeTime(iso) {
+  if (!iso) return "";
+  const diff = (Date.now() - new Date(iso).getTime()) / 60000;
+  if (diff < 1) return "방금 전";
+  if (diff < 60) return `${Math.floor(diff)}분 전`;
+  if (diff < 60 * 24) return `${Math.floor(diff / 60)}시간 전`;
+  return `${Math.floor(diff / 60 / 24)}일 전`;
+}
+
+function formatDateTime(iso) {
+  if (!iso) return "-";
+  return new Date(iso).toLocaleString("ko-KR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function render() {
+  const items = state.articles
+    .filter((a) => state.category === "all" || a.category === state.category)
+    .sort((a, b) => b.score - a.score);
+
+  listEl.replaceChildren();
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "표시할 뉴스가 없습니다. 새로고침을 눌러 보세요.";
+    listEl.append(empty);
+    return;
+  }
+
+  for (const a of items) {
+    const node = tpl.content.firstElementChild.cloneNode(true);
+    node.href = a.url;
+    if (visited.has(a.id)) node.classList.add("visited");
+    node.addEventListener("click", () => {
+      visited.add(a.id);
+      localStorage.setItem(VISITED_KEY, JSON.stringify([...visited].slice(-500)));
+      node.classList.add("visited");
+    });
+
+    const badge = node.querySelector(".badge");
+    badge.textContent = a.category === "security" ? "보안" : "IT";
+    badge.classList.add(a.category);
+
+    const score = node.querySelector(".score");
+    score.textContent = `중요도 ${Number(a.score).toFixed(1)}`;
+    if (a.score >= 8) score.classList.add("hot");
+
+    node.querySelector(".card-title").textContent = a.title;
+    node.querySelector(".card-summary").textContent = a.summary || a.snippet || "";
+    const tags = node.querySelector(".tags");
+    for (const t of a.tags || []) {
+      const s = document.createElement("span");
+      s.textContent = `#${t}`;
+      tags.append(s);
+    }
+    node.querySelector(".source").textContent = a.source;
+    node.querySelector(".time").textContent = relativeTime(a.published);
+    listEl.append(node);
+  }
+}
+
+function setRunning(running) {
+  refreshBtn.disabled = running;
+  refreshBtn.classList.toggle("spinning", running);
+  refreshBtn.querySelector("span").textContent = running ? "가져오는 중…" : "새로고침";
+}
+
+const CONFIG = window.NEWS_CONFIG || { mode: "server" };
+const STATIC = CONFIG.mode === "static";
+const TOKEN_KEY = "gh-dispatch-token";
+let lastFetchedAt = null;
+let staticRefresh = null; // { since, deadline } — GitHub 워크플로 완료 대기 중
+
+async function fetchNews() {
+  // static 모드: GitHub Pages CDN 캐시를 피하려고 쿼리를 붙인다
+  const url = STATIC ? `news.json?t=${Date.now()}` : "api/news";
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function load() {
+  try {
+    const data = await fetchNews();
+    lastFetchedAt = data.fetched_at;
+    if (staticRefresh) {
+      if (data.fetched_at !== staticRefresh.since) {
+        staticRefresh = null;
+      } else if (Date.now() > staticRefresh.deadline) {
+        staticRefresh = null;
+        alert("아직 새 결과가 반영되지 않았어요. GitHub Actions 실행 상태를 확인해 주세요.");
+      } else {
+        data.running = true;
+      }
+    }
+    state.articles = data.articles || [];
+    const method = data.method === "claude" ? "Claude 선별" : data.method === "keywords" ? "키워드 선별" : "";
+    const failed = Object.keys(data.feed_errors || {}).length;
+    metaEl.textContent = [
+      `업데이트 ${formatDateTime(data.fetched_at)}`,
+      method,
+      data.next_run ? `다음 자동 수집 ${formatDateTime(data.next_run)}` : "",
+      failed ? `피드 ${failed}개 실패` : "",
+      data.last_error ? `오류: ${data.last_error}` : "",
+    ].filter(Boolean).join(" · ");
+    setRunning(data.running);
+    render();
+    if (data.running) schedulePoll();
+  } catch (e) {
+    metaEl.textContent = "서버에 연결할 수 없습니다.";
+    setRunning(false);
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(load, STATIC ? 15000 : 2000);
+}
+
+function getToken() {
+  let token = localStorage.getItem(TOKEN_KEY);
+  if (!token) {
+    token = prompt(
+      "새로고침은 GitHub에서 수집 작업을 실행합니다.\n" +
+        `${CONFIG.repo} 저장소의 Actions 쓰기 권한만 가진 GitHub 토큰을 입력하세요.\n` +
+        "(이 기기에만 저장됩니다)"
+    );
+    if (token) localStorage.setItem(TOKEN_KEY, token.trim());
+  }
+  return token && token.trim();
+}
+
+async function dispatchWorkflow() {
+  const token = getToken();
+  if (!token) return false;
+  const res = await fetch(
+    `https://api.github.com/repos/${CONFIG.repo}/actions/workflows/${CONFIG.workflow}/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: JSON.stringify({ ref: CONFIG.branch }),
+    }
+  );
+  if (res.status === 204) return true;
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    localStorage.removeItem(TOKEN_KEY);
+    alert(`토큰이 유효하지 않거나 권한이 없어요 (HTTP ${res.status}). 다시 눌러 새 토큰을 입력하세요.`);
+  } else {
+    alert(`수집 요청 실패 (HTTP ${res.status})`);
+  }
+  return false;
+}
+
+refreshBtn.addEventListener("click", async () => {
+  setRunning(true);
+  if (STATIC) {
+    const ok = await dispatchWorkflow().catch(() => false);
+    if (!ok) return setRunning(false);
+    staticRefresh = { since: lastFetchedAt, deadline: Date.now() + 8 * 60 * 1000 };
+    metaEl.textContent = "GitHub에서 수집 중… 보통 2~3분 걸려요";
+  } else {
+    await fetch("api/refresh", { method: "POST" });
+  }
+  schedulePoll();
+});
+
+// 토큰 재설정: 새로고침 버튼 길게 누르기
+let pressTimer = null;
+refreshBtn.addEventListener("pointerdown", () => {
+  if (!STATIC) return;
+  pressTimer = setTimeout(() => {
+    if (confirm("저장된 GitHub 토큰을 지울까요?")) localStorage.removeItem(TOKEN_KEY);
+  }, 1200);
+});
+["pointerup", "pointerleave"].forEach((ev) => refreshBtn.addEventListener(ev, () => clearTimeout(pressTimer)));
+
+document.querySelectorAll(".tab").forEach((tab) =>
+  tab.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    tab.classList.add("active");
+    state.category = tab.dataset.cat;
+    render();
+  })
+);
+
+// 앱을 다시 열었을 때(백그라운드 → 포그라운드) 최신 데이터로 갱신
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") load();
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+
+load();

@@ -1,0 +1,13 @@
+{
+  "name": "오늘의 IT·보안 뉴스",
+  "short_name": "오늘의 뉴스",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "ko",
+  "icons": [
+    { "src": "static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
