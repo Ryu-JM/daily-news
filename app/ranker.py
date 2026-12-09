@@ -73,10 +73,11 @@ def rank_with_keywords(articles: list[Article], top_n: int) -> list[Article]:
         a.score, a.tags = keyword_score(a)
         a.summary = a.snippet[:160]
         a.reason = "키워드: " + ", ".join(a.tags) if a.tags else "최신 기사"
-    return _top_per_category(articles, top_n)
+        a.scored_by = "keywords"
+    return top_per_category(articles, top_n)
 
 
-def _top_per_category(articles: list[Article], top_n: int) -> list[Article]:
+def top_per_category(articles: list[Article], top_n: int) -> list[Article]:
     out: list[Article] = []
     for cat in CATEGORIES:
         items = sorted((a for a in articles if a.category == cat), key=lambda a: a.score, reverse=True)
@@ -203,13 +204,15 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
                 a.title_ko = (item.get("title_ko") or "").strip()
             a.reason = item["reason"]
             a.tags = list(item["tags"])[:3]
+            a.scored_by = provider.name
         else:  # 모델이 빠뜨렸거나 실패한 배치의 기사는 키워드 점수로 채운다
             missing += 1
             a.score, a.tags = keyword_score(a)
             a.summary = a.snippet[:160]
             a.reason = "키워드 기반 점수"
+            a.scored_by = "keywords"
     log.info("%s 랭킹: %d건 평가, %d건 키워드 대체", provider.name, len(articles) - missing, missing)
-    return _top_per_category(articles, top_n)
+    return top_per_category(articles, top_n)
 
 
 # ---------------------------------------------------------------------------

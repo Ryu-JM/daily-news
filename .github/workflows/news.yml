@@ -4,7 +4,14 @@ on:
   schedule:
     # 22:40 UTC = 07:40 KST. GitHub 예약 실행은 수~수십 분 늦어질 수 있어 8시보다 일찍 잡는다
     - cron: "40 22 * * *"
-  workflow_dispatch: {} # 앱의 새로고침 버튼 / Actions 탭에서 수동 실행
+    # 08:20~22:20 KST 2시간마다: 키워드로 채워진 기사만 Gemini로 재평가 (없으면 배포 안 함)
+    - cron: "20 23,1,3,5,7,9,11,13 * * *"
+  workflow_dispatch: # 앱의 새로고침 버튼 / Actions 탭에서 수동 실행
+    inputs:
+      rescore:
+        description: "수집 없이 키워드 기사만 재평가"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +26,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.site.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,8 +37,18 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
       - name: Fetch, rank, build site
-        run: python -m app.build_static
+        id: site
+        # 아침 예약 실행·수동 실행은 전체 수집, 나머지 예약 실행은 재평가만
+        run: |
+          if { [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" != "40 22 * * *" ]; } || [ "$RESCORE" = "true" ]; then
+            python -m app.build_static --rescore
+          else
+            python -m app.build_static
+          fi
         env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RESCORE: ${{ inputs.rescore }}
           PYTHONUNBUFFERED: "1"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
@@ -38,11 +57,13 @@ jobs:
           DAILY_FETCH_HOUR: "8"
           DAILY_FETCH_MINUTE: "0"
       - uses: actions/upload-pages-artifact@v3
+        if: steps.site.outputs.changed == 'true'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

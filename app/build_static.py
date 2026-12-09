@@ -1,24 +1,64 @@
 """서버 없이 배포하기 위한 정적 사이트 빌드 (GitHub Actions에서 실행).
 
 뉴스를 한 번 수집·선별한 뒤 static/ 파일과 news.json을 site/ 폴더에 모은다.
-실행: python -m app.build_static [--skip-fetch]
+실행: python -m app.build_static [--skip-fetch | --rescore]
+  --rescore: 수집하지 않고, 배포된 사이트의 후보 중 키워드로 채워진 기사만 LLM으로 재평가한다.
+             바뀐 게 없으면 사이트를 만들지 않는다 (GITHUB_OUTPUT에 changed=false).
 환경 변수 GITHUB_REPOSITORY(owner/repo)가 있으면 앱의 새로고침 버튼이
 이 저장소의 워크플로를 실행하도록 설정한다.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sys
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from .config import ROOT, load_settings
 from .service import NewsService
 
 SITE = ROOT / "site"
 WORKFLOW_FILE = "news.yml"
+log = logging.getLogger(__name__)
+
+
+def pages_url() -> str:
+    if os.getenv("PAGES_URL"):
+        return os.environ["PAGES_URL"].rstrip("/") + "/"
+    owner, _, repo = os.getenv("GITHUB_REPOSITORY", "").partition("/")
+    if not repo:
+        raise SystemExit("GITHUB_REPOSITORY 또는 PAGES_URL이 필요합니다")
+    return f"https://{owner.lower()}.github.io/{repo}/"
+
+
+def set_output(name: str, value: str) -> None:
+    out = os.getenv("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
+def download_published(service: NewsService) -> bool:
+    """배포된 사이트에서 news.json / candidates.json을 받아 data/에 둔다."""
+    base = pages_url()
+    stamp = int(datetime.now().timestamp())
+    got = {}
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        for name in ("news.json", "candidates.json"):
+            res = client.get(f"{base}{name}?t={stamp}")
+            if res.status_code != 200:
+                log.info("%s%s 없음 (HTTP %s)", base, name, res.status_code)
+                return False
+            got[name] = res.json()
+    news = {k: v for k, v in got["news.json"].items() if k not in ("running", "last_error", "next_run")}
+    service._write(service.settings.data_file, news)
+    service._write(service.candidates_file, got["candidates.json"])
+    return True
 
 
 def next_run_iso(settings) -> str:
@@ -30,10 +70,15 @@ def next_run_iso(settings) -> str:
     return run.isoformat()
 
 
-def build(skip_fetch: bool = False) -> None:
+def build(skip_fetch: bool = False, rescore: bool = False) -> None:
     settings = load_settings()
     service = NewsService(settings)
-    if not skip_fetch:
+    if rescore:
+        if not download_published(service) or service.rescore() == 0:
+            print("재평가할 기사가 없거나 바뀐 것이 없어 배포를 건너뜁니다")
+            set_output("changed", "false")
+            return
+    elif not skip_fetch:
         service.refresh()
         if service.last_error:
             raise SystemExit(f"뉴스 수집 실패: {service.last_error}")
@@ -63,12 +108,14 @@ def build(skip_fetch: bool = False) -> None:
 
     payload = {**data, "running": False, "last_error": None, "next_run": next_run_iso(settings)}
     (SITE / "news.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    candidates = service.load_candidates()
+    if candidates is not None:  # 나중에 재평가(--rescore)할 때 다시 받아 쓴다
+        (SITE / "candidates.json").write_text(json.dumps(candidates, ensure_ascii=False), encoding="utf-8")
     (SITE / ".nojekyll").write_text("", encoding="utf-8")
+    set_output("changed", "true")
     print(f"site/ 빌드 완료: 기사 {len(data['articles'])}건 ({data.get('method')})")
 
 
 if __name__ == "__main__":
-    import logging
-
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    build(skip_fetch="--skip-fetch" in sys.argv)
+    build(skip_fetch="--skip-fetch" in sys.argv, rescore="--rescore" in sys.argv)

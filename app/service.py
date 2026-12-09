@@ -7,8 +7,8 @@ import threading
 from datetime import datetime, timezone
 
 from .config import Settings, load_feeds
-from .fetcher import fetch_all
-from .ranker import rank
+from .fetcher import Article, fetch_all
+from .ranker import rank, rank_with_provider, select_provider, top_per_category
 
 log = logging.getLogger(__name__)
 
@@ -21,14 +21,30 @@ class NewsService:
         self.last_error: str | None = None
 
     # -- 저장소 ---------------------------------------------------------------
+    @property
+    def candidates_file(self):
+        # 선별 전 전체 후보(점수 포함). 키워드로 채워진 기사를 나중에 재평가할 때 쓴다
+        return self.settings.data_file.with_name("candidates.json")
+
     def load(self) -> dict | None:
-        path = self.settings.data_file
+        return self._read(self.settings.data_file)
+
+    def load_candidates(self) -> list[dict] | None:
+        return self._read(self.candidates_file)
+
+    @staticmethod
+    def _read(path):
         if not path.exists():
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _save(self, payload: dict) -> None:
-        path = self.settings.data_file
+    def _save(self, payload: dict, candidates: list[Article] | None = None) -> None:
+        self._write(self.settings.data_file, payload)
+        if candidates is not None:
+            self._write(self.candidates_file, [a.to_dict() for a in candidates])
+
+    @staticmethod
+    def _write(path, payload) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -56,7 +72,8 @@ class NewsService:
                     "candidate_count": len(result.articles),
                     "feed_errors": result.errors,
                     "articles": [a.to_dict() for a in selected],
-                }
+                },
+                candidates=result.articles,
             )
             log.info("기사 %d건 선별 완료 (%s)", len(selected), method)
             return True
@@ -67,6 +84,42 @@ class NewsService:
         finally:
             self.running = False
             self._lock.release()
+
+    def rescore(self) -> int:
+        """키워드로 점수가 매겨진 후보만 LLM으로 다시 평가하고 선별을 갱신한다.
+
+        재평가에 성공한 기사 수를 반환 (0이면 바뀐 것 없음, 저장하지 않음).
+        """
+        data, raw = self.load(), self.load_candidates()
+        if not data or not raw:
+            log.info("재평가: 저장된 후보가 없습니다")
+            return 0
+        fields = Article.__dataclass_fields__
+        articles = [Article(**{k: v for k, v in c.items() if k in fields}) for c in raw]
+        pending = [a for a in articles if a.scored_by in ("", "keywords")]
+        if not pending:
+            log.info("재평가: 키워드로 채워진 기사가 없습니다")
+            return 0
+        provider = select_provider(self.settings.model, self.settings.gemini_models)
+        if provider is None:
+            log.info("재평가: LLM 키가 없습니다")
+            return 0
+        log.info("재평가: 키워드 점수 기사 %d건을 %s로 다시 평가", len(pending), provider.name)
+        if rank_with_provider(pending, self.settings.top_n, provider) is None:
+            return 0
+        improved = sum(a.scored_by == provider.name for a in pending)
+        if improved == 0:
+            return 0
+        selected = top_per_category(articles, self.settings.top_n)
+        payload = {
+            **data,
+            "method": provider.name,
+            "rescored_at": datetime.now(timezone.utc).isoformat(),
+            "articles": [a.to_dict() for a in selected],
+        }
+        self._save(payload, candidates=articles)
+        log.info("재평가: %d건 평가 완료, 남은 키워드 기사 %d건", improved, len(pending) - improved)
+        return improved
 
     def refresh_in_background(self) -> bool:
         if self.running:

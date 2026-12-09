@@ -41,6 +41,7 @@ class Article:
     tags: list[str] = field(default_factory=list)
     title_ko: str = ""  # 영문 기사의 한국어 번역 제목 (LLM 선별 시에만 채워짐)
     lang: str = ""  # "ko" / "en" - 제목에 한글이 있으면 ko
+    scored_by: str = ""  # 점수를 매긴 방식: "gemini" / "claude" / "keywords" (나중에 재평가 대상 판별용)
 
     def __post_init__(self) -> None:
         if not self.lang:
