@@ -1,0 +1,38 @@
+name: Keepalive
+
+# GitHub는 공개 저장소에 60일간 활동(커밋)이 없으면 예약 실행을 자동으로 끈다.
+# 매달 1일, 마지막 커밋이 40일 이상 지났을 때만 빈 커밋을 남겨 news.yml 예약 실행이 계속 돌게 한다.
+on:
+  schedule:
+    - cron: "0 0 1 * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "기간과 상관없이 바로 커밋 (동작 확인용)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit if the repository has been idle
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          last=$(git log -1 --format=%ct)
+          idle_days=$(( ($(date +%s) - last) / 86400 ))
+          echo "마지막 커밋 후 ${idle_days}일"
+          if [ "$idle_days" -lt 40 ] && [ "$FORCE" != "true" ]; then
+            echo "최근 활동이 있어 건너뜁니다"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Keepalive: prevent scheduled workflows from being disabled"
+          git push

@@ -19,6 +19,7 @@
 - `app/build_static.py`가 `site/`에 정적 사이트 생성, `index.html`의 `window.NEWS_CONFIG`를 static 모드로 치환
 - static 모드에서 새로고침 버튼은 폰에 저장된 GitHub fine-grained 토큰으로 워크플로를 dispatch하고 `news.json`의 `fetched_at` 변경을 폴링
 - LLM 키는 저장소 Secret `GEMINI_API_KEY`(우선) / `ANTHROPIC_API_KEY`. 모델 변경은 저장소 Variable `GEMINI_MODEL`(쉼표 구분). 둘 다 없으면 키워드 폴백
+- `.github/workflows/keepalive.yml`: 매달 1일, 마지막 커밋이 40일 넘었으면 빈 커밋 (공개 저장소 60일 무활동 시 예약 실행 자동 중지 방지). 원격에 봇 커밋이 생길 수 있으니 push 전 `git pull --rebase`
 - 프론트엔드 경로는 반드시 상대 경로 유지 (Pages는 `/daily-news/` 하위에서 서빙)
 
 ## 명령
