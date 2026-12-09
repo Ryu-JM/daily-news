@@ -95,8 +95,10 @@ SYSTEM_PROMPT = """당신은 한국의 IT/보안 실무자를 위한 아침 뉴�
   릴리스가 중요합니다. 단순 제품 리뷰, 할인 소식, 루머성 기사는 낮게 평가합니다.
 - 같은 사건을 다룬 기사가 여러 개면 가장 정보가 많은 하나만 높게 평가하고 나머지는 낮게 줍니다.
 
-각 기사에 대해 0~10 점수(10이 가장 중요), 한국어 한 줄 요약(80자 이내),
-선정/비선정 이유(40자 이내), 핵심 태그 1~3개를 반환하세요. 입력의 모든 기사를 빠짐없이 평가하고,
+각 기사에 대해 0~10 점수(10이 가장 중요), 한국어 제목(title_ko), 한국어 한 줄 요약(80자 이내),
+선정/비선정 이유(40자 이내), 핵심 태그 1~3개를 반환하세요.
+title_ko: 영문 기사는 제목을 자연스러운 한국어로 번역하고(제품명·회사명·CVE 번호는 원문 유지),
+한국어 기사는 원래 제목을 그대로 돌려줍니다. 입력의 모든 기사를 빠짐없이 평가하고,
 id는 입력값을 그대로 돌려줍니다."""
 
 OUTPUT_SCHEMA = {
@@ -109,11 +111,12 @@ OUTPUT_SCHEMA = {
                 "properties": {
                     "id": {"type": "string"},
                     "score": {"type": "number"},
+                    "title_ko": {"type": "string"},
                     "summary": {"type": "string"},
                     "reason": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["id", "score", "summary", "reason", "tags"],
+                "required": ["id", "score", "title_ko", "summary", "reason", "tags"],
                 "additionalProperties": False,
             },
         }
@@ -176,6 +179,8 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
         if item:
             a.score = float(item["score"])
             a.summary = item["summary"]
+            if a.lang == "en":
+                a.title_ko = (item.get("title_ko") or "").strip()
             a.reason = item["reason"]
             a.tags = list(item["tags"])[:3]
         else:  # 모델이 빠뜨렸거나 실패한 배치의 기사는 키워드 점수로 채운다

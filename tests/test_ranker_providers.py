@@ -5,6 +5,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from app import ranker
+from app.fetcher import Article
 from app.config import DEFAULT_GEMINI_MODELS, load_settings
 from tests.test_pipeline import art
 
@@ -148,3 +149,19 @@ def test_gemini_server_error_falls_through_and_demotes(monkeypatch):
     provider.rank_batch(batch)
     provider.rank_batch(batch)
     assert models.tried == ["a", "b", "b"]  # 두 번째 배치는 과부하였던 a를 뒤로 미룸
+
+
+def test_english_articles_get_korean_title(monkeypatch):
+    en = Article(id="en1", title="Chrome zero-day exploited", url="https://a/1", source="s",
+                 category="security", published=None, snippet="")
+    ko = Article(id="ko1", title="크롬 제로데이 악용", url="https://a/2", source="s",
+                 category="security", published=None, snippet="")
+    assert (en.lang, ko.lang) == ("en", "ko")
+
+    def rank_batch(batch):
+        return {a.id: {"id": a.id, "score": 9, "title_ko": "번역 제목", "summary": "요약", "reason": "r", "tags": []}
+                for a in batch}
+
+    ranker.rank_with_provider([en, ko], 10, ranker.Provider("gemini", 10, rank_batch))
+    assert en.title_ko == "번역 제목"
+    assert ko.title_ko == ""  # 한국어 기사는 원래 제목 그대로 사용

@@ -23,6 +23,9 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
+_HANGUL = re.compile(r"[가-힣]")
+
+
 @dataclass
 class Article:
     id: str
@@ -36,6 +39,12 @@ class Article:
     summary: str = ""
     reason: str = ""
     tags: list[str] = field(default_factory=list)
+    title_ko: str = ""  # 영문 기사의 한국어 번역 제목 (LLM 선별 시에만 채워짐)
+    lang: str = ""  # "ko" / "en" - 제목에 한글이 있으면 ko
+
+    def __post_init__(self) -> None:
+        if not self.lang:
+            self.lang = "ko" if _HANGUL.search(self.title) else "en"
 
     def to_dict(self) -> dict:
         return asdict(self)

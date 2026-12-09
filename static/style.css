@@ -80,10 +80,14 @@ h1 { font-size: 1.25rem; margin: 0; }
 .badge { font-size: .72rem; font-weight: 700; padding: 3px 8px; border-radius: 6px; color: #fff; }
 .badge.security { background: var(--sec); }
 .badge.it { background: var(--it); }
+.badges { display: flex; gap: 6px; align-items: center; }
+.lang { font-size: .72rem; font-weight: 700; padding: 2px 7px; border-radius: 6px; color: var(--muted); border: 1px solid currentColor; }
+.lang[hidden], .card-orig[hidden] { display: none; }
 .score { font-size: .78rem; font-weight: 700; color: var(--muted); }
 .score.hot { color: var(--sec); }
 
 .card-title { font-size: 1.02rem; line-height: 1.4; margin: 0; }
+.card-orig { font-size: .76rem; line-height: 1.4; color: var(--muted); margin: -4px 0 0; overflow-wrap: anywhere; }
 .card-summary { font-size: .88rem; line-height: 1.5; color: var(--muted); margin: 0; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tags span { font-size: .72rem; padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }

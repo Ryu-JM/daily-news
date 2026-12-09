@@ -55,7 +55,16 @@ function render() {
     score.textContent = `중요도 ${Number(a.score).toFixed(1)}`;
     if (a.score >= 8) score.classList.add("hot");
 
-    node.querySelector(".card-title").textContent = a.title;
+    // 영문 기사: 번역 제목을 크게, 원문 제목은 작게 표시
+    node.querySelector(".card-title").textContent = a.title_ko || a.title;
+    if (a.lang === "en") {
+      node.querySelector(".lang").hidden = false;
+      if (a.title_ko) {
+        const orig = node.querySelector(".card-orig");
+        orig.textContent = a.title;
+        orig.hidden = false;
+      }
+    }
     node.querySelector(".card-summary").textContent = a.summary || a.snippet || "";
     const tags = node.querySelector(".tags");
     for (const t of a.tags || []) {
