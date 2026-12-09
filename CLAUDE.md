@@ -8,7 +8,7 @@
 - `app/ranker.py` — LLM 랭킹. `GEMINI_API_KEY` 있으면 Gemini(`google-genai`, `response_json_schema`, `GEMINI_MODEL` 목록을 404/429 시 순차 시도), 없으면 `ANTHROPIC_API_KEY`로 Claude(`client.beta.messages.create` + JSON schema + `fallbacks="default"`). 배치 단위로 실패 격리, 실패 배치·누락 기사는 키워드 점수로 대체. 인증 오류는 `FatalProviderError`로 즉시 중단
 - `app/service.py` — 수집→랭킹→`data/news.json` 저장. 락으로 동시 실행 방지
 - `app/main.py` — FastAPI + APScheduler(매일 `DAILY_FETCH_HOUR:MINUTE`). 서버 시작 시 오늘 예약 수집을 놓쳤으면 즉시 수집
-- `static/` — 바닐라 JS 프론트엔드, `manifest.webmanifest` + `sw.js`(PWA)
+- `static/` — 바닐라 JS 프론트엔드, `manifest.webmanifest` + `sw.js`(PWA). 관심 뉴스(★)는 기기 localStorage `starred-articles`에 기사 전체를 저장 (서버 없음)
 - `feeds.json` — 피드 목록(`it` / `security`). 피드 추가·삭제는 여기서만
 - 설정은 `.env` (`.env.example` 참고). 비밀값은 `.env`에만 둔다
 

@@ -1,6 +1,6 @@
 // 앱 껍데기(HTML/CSS/JS)는 캐시, 데이터는 네트워크 우선 + 오프라인 시 마지막 응답 사용.
 // 경로는 모두 상대 경로: 로컬 서버(/)와 GitHub Pages(/<repo>/) 양쪽에서 동작해야 한다.
-const CACHE = "news-v4";
+const CACHE = "news-v5";
 const SHELL = ["./", "static/style.css", "static/app.js", "static/icon.svg", "manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {

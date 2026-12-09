@@ -3,11 +3,33 @@ const metaEl = document.getElementById("meta");
 const refreshBtn = document.getElementById("refresh");
 const tpl = document.getElementById("card-tpl");
 const VISITED_KEY = "visited-articles";
+const STAR_KEY = "starred-articles";
+const starCountEl = document.getElementById("star-count");
 
 let state = { articles: [], category: "all" };
 let pollTimer = null;
 
 const visited = new Set(JSON.parse(localStorage.getItem(VISITED_KEY) || "[]"));
+
+// 관심 뉴스: 다음 날 목록에서 사라져도 볼 수 있게 기사 전체를 이 기기에 저장한다 { id: {...article, saved_at} }
+let starred = {};
+try {
+  starred = JSON.parse(localStorage.getItem(STAR_KEY) || "{}");
+} catch {
+  starred = {};
+}
+
+function saveStarred() {
+  localStorage.setItem(STAR_KEY, JSON.stringify(starred));
+  const n = Object.keys(starred).length;
+  starCountEl.textContent = n ? ` ${n}` : "";
+}
+
+function toggleStar(article) {
+  if (starred[article.id]) delete starred[article.id];
+  else starred[article.id] = { ...article, saved_at: new Date().toISOString() };
+  saveStarred();
+}
 
 function relativeTime(iso) {
   if (!iso) return "";
@@ -24,15 +46,20 @@ function formatDateTime(iso) {
 }
 
 function render() {
-  const items = state.articles
-    .filter((a) => state.category === "all" || a.category === state.category)
-    .sort((a, b) => b.score - a.score);
+  const starTab = state.category === "starred";
+  const items = starTab
+    ? Object.values(starred).sort((a, b) => (b.saved_at || "").localeCompare(a.saved_at || ""))
+    : state.articles
+        .filter((a) => state.category === "all" || a.category === state.category)
+        .sort((a, b) => b.score - a.score);
 
   listEl.replaceChildren();
   if (items.length === 0) {
     const empty = document.createElement("p");
     empty.className = "empty";
-    empty.textContent = "표시할 뉴스가 없습니다. 새로고침을 눌러 보세요.";
+    empty.textContent = starTab
+      ? "카드의 ☆를 누르면 관심 뉴스로 저장돼 여기에 모여요."
+      : "표시할 뉴스가 없습니다. 새로고침을 눌러 보세요.";
     listEl.append(empty);
     return;
   }
@@ -45,6 +72,23 @@ function render() {
       visited.add(a.id);
       localStorage.setItem(VISITED_KEY, JSON.stringify([...visited].slice(-500)));
       node.classList.add("visited");
+    });
+
+    const star = node.querySelector(".star");
+    const paintStar = () => {
+      const on = Boolean(starred[a.id]);
+      star.textContent = on ? "★" : "☆";
+      star.classList.toggle("on", on);
+      star.setAttribute("aria-pressed", String(on));
+      star.setAttribute("aria-label", on ? "관심 뉴스에서 빼기" : "관심 뉴스로 저장");
+    };
+    paintStar();
+    star.addEventListener("click", (e) => {
+      e.preventDefault(); // 카드 링크로 이동하지 않게
+      e.stopPropagation();
+      toggleStar(a);
+      if (starTab) render();
+      else paintStar();
     });
 
     const badge = node.querySelector(".badge");
@@ -73,7 +117,9 @@ function render() {
       tags.append(s);
     }
     node.querySelector(".source").textContent = a.source;
-    node.querySelector(".time").textContent = relativeTime(a.published);
+    node.querySelector(".time").textContent = starTab
+      ? `저장 ${relativeTime(a.saved_at)}`
+      : relativeTime(a.published);
     listEl.append(node);
   }
 }
@@ -208,7 +254,8 @@ document.querySelectorAll(".tab").forEach((tab) =>
 
 // 앱을 다시 열었을 때(백그라운드 → 포그라운드) 최신 데이터로 갱신
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") load();
+  if (document.visibilityState === "visible") saveStarred();
+load();
 });
 
 if ("serviceWorker" in navigator) {

@@ -29,6 +29,7 @@
       <button role="tab" data-cat="all" class="tab active">전체</button>
       <button role="tab" data-cat="security" class="tab">보안</button>
       <button role="tab" data-cat="it" class="tab">IT</button>
+      <button role="tab" data-cat="starred" class="tab">★ 관심<span id="star-count" class="count"></span></button>
     </nav>
   </header>
 
@@ -38,7 +39,10 @@
     <a class="card" target="_blank" rel="noopener noreferrer">
       <div class="card-head">
         <span class="badges"><span class="badge"></span><span class="lang" hidden>영문</span></span>
-        <span class="score"></span>
+        <span class="head-right">
+          <span class="score"></span>
+          <button type="button" class="star" aria-label="관심 뉴스로 저장" aria-pressed="false">☆</button>
+        </span>
       </div>
       <h2 class="card-title"></h2>
       <p class="card-orig" hidden></p>
