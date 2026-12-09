@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from .config import Settings, load_feeds
 from .fetcher import Article, fetch_all
-from .ranker import rank, rank_with_provider, select_provider, top_per_category
+from .ranker import rank, rank_with_provider, select_provider, select_top
 
 log = logging.getLogger(__name__)
 
@@ -105,12 +105,12 @@ class NewsService:
             log.info("재평가: LLM 키가 없습니다")
             return 0
         log.info("재평가: 키워드 점수 기사 %d건을 %s로 다시 평가", len(pending), provider.name)
-        if rank_with_provider(pending, self.settings.top_n, provider) is None:
+        if rank_with_provider(pending, self.settings.top_n, provider, dedupe=False) is None:
             return 0
         improved = sum(a.scored_by == provider.name for a in pending)
         if improved == 0:
             return 0
-        selected = top_per_category(articles, self.settings.top_n)
+        selected = select_top(articles, self.settings.top_n, provider)  # 전체 후보로 다시 중복 묶기
         payload = {
             **data,
             "method": provider.name,

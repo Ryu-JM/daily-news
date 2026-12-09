@@ -42,6 +42,8 @@ class Article:
     title_ko: str = ""  # 영문 기사의 한국어 번역 제목 (LLM 선별 시에만 채워짐)
     lang: str = ""  # "ko" / "en" - 제목에 한글이 있으면 ko
     scored_by: str = ""  # 점수를 매긴 방식: "gemini" / "claude" / "keywords" (나중에 재평가 대상 판별용)
+    duplicate_of: str = ""  # 같은 사건의 대표 기사 id (이 기사는 목록에서 숨김)
+    related: list[dict] = field(default_factory=list)  # 대표 기사에 묶인 같은 사건 기사 {title, source, url}
 
     def __post_init__(self) -> None:
         if not self.lang:

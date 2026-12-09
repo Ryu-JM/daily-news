@@ -200,3 +200,20 @@ def test_gemini_keeps_partial_result_when_all_models_incomplete(monkeypatch):
     partial = '{"items": [{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}]}' % batch[0].id
     patch_client(monkeypatch, {"a": fake_response(partial)})
     assert list(ranker.gemini_provider(["a"]).rank_batch(batch)) == [batch[0].id]
+
+
+def test_gemini_dedupe_returns_groups(monkeypatch):
+    pool = make_articles(1)
+    groups = '{"groups": [{"keep": "%s", "duplicates": ["%s"]}]}' % (pool[0].id, pool[1].id)
+    models = patch_client(monkeypatch, {"a": 503, "b": fake_response(groups)})
+
+    def generate_content(model, contents, config):
+        models.tried.append(model)
+        if model == "a":
+            raise genai_errors.ServerError(503, {"error": {"code": 503, "message": "busy", "status": "UNAVAILABLE"}})
+        assert config.system_instruction == ranker.DEDUPE_PROMPT
+        return fake_response(groups)
+
+    models.generate_content = generate_content
+    assert ranker.gemini_provider(["a", "b"]).dedupe(pool) == [{"keep": pool[0].id, "duplicates": [pool[1].id]}]
+    assert models.tried == ["a", "b"]

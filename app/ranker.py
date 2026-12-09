@@ -139,6 +139,7 @@ class Provider:
     batch_size: int  # 한 요청에 보낼 기사 수
     rank_batch: Callable[[list[Article]], dict[str, dict]]
     concurrency: int = 1  # 동시에 보낼 배치 수
+    dedupe: Callable[[list[Article]], list[dict]] | None = None  # 같은 사건 묶기 (선택)
 
 
 def _format_batch(articles: list[Article]) -> str:
@@ -159,12 +160,10 @@ def _format_batch(articles: list[Article]) -> str:
     return "후보 기사 (JSON Lines):\n" + "\n".join(lines)
 
 
-def _parse_items(text: str) -> dict[str, dict]:
-    return {item["id"]: item for item in json.loads(text)["items"]}
-
-
-def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) -> list[Article] | None:
-    """LLM으로 랭킹. 한 배치도 성공하지 못하면 None."""
+def rank_with_provider(
+    articles: list[Article], top_n: int, provider: Provider, dedupe: bool = True
+) -> list[Article] | None:
+    """LLM으로 랭킹. 한 배치도 성공하지 못하면 None. dedupe=False면 같은 사건 묶기를 건너뛴다."""
     results: dict[str, dict] = {}
     batches = [articles[i : i + provider.batch_size] for i in range(0, len(articles), provider.batch_size)]
     with ThreadPoolExecutor(max_workers=provider.concurrency) as pool:
@@ -212,7 +211,89 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
             a.reason = "키워드 기반 점수"
             a.scored_by = "keywords"
     log.info("%s 랭킹: %d건 평가, %d건 키워드 대체", provider.name, len(articles) - missing, missing)
-    return top_per_category(articles, top_n)
+    return select_top(articles, top_n, provider if dedupe else None)
+
+
+# ---------------------------------------------------------------------------
+# 같은 사건 묶기 (중복 제거)
+# ---------------------------------------------------------------------------
+DEDUPE_POOL_PER_CATEGORY = 20  # 카테고리별 상위 몇 건을 중복 검사할지 (top_n보다 넉넉히)
+
+DEDUPE_PROMPT = """당신은 뉴스 편집자입니다. 아래 기사 목록에서 같은 사건·발표·사고를 다룬 기사끼리 묶으세요.
+- 매체가 달라도, 수치(취약점 개수, 피해 규모 등)가 조금 달라도 같은 사건이면 같은 묶음입니다.
+  예: 같은 달 MS 패치 화요일을 다룬 기사들, 같은 회사의 같은 유출 사고를 다룬 기사들
+- 같은 회사의 서로 다른 소식, 같은 제품의 서로 다른 취약점은 별개입니다.
+- 두 건 이상인 묶음만 반환합니다. 확실하지 않으면 묶지 않습니다.
+- keep에는 묶음에서 가장 정보가 많고 중요한 기사 id를, duplicates에는 나머지 id를 넣습니다.
+id는 입력값을 그대로 씁니다."""
+
+DEDUPE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "groups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "keep": {"type": "string"},
+                    "duplicates": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["keep", "duplicates"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["groups"],
+    "additionalProperties": False,
+}
+
+
+def _format_dedupe(articles: list[Article]) -> str:
+    lines = [
+        json.dumps(
+            {"id": a.id, "source": a.source, "title": a.title_ko or a.title, "summary": a.summary[:120]},
+            ensure_ascii=False,
+        )
+        for a in articles
+    ]
+    return "기사 목록 (JSON Lines):\n" + "\n".join(lines)
+
+
+def apply_groups(articles: list[Article], groups: list[dict]) -> int:
+    """같은 사건 묶음을 반영: 대표 기사에 related를 달고 나머지는 duplicate_of로 표시. 묶인 중복 수 반환."""
+    by_id = {a.id: a for a in articles}
+    merged = 0
+    for g in groups:
+        ids = [i for i in dict.fromkeys([g.get("keep", ""), *g.get("duplicates", [])]) if i in by_id]
+        members = [by_id[i] for i in ids if not by_id[i].duplicate_of]
+        if len(members) < 2:
+            continue
+        keep = by_id.get(g.get("keep"))
+        if keep not in members:
+            keep = max(members, key=lambda a: a.score)
+        for a in members:
+            if a is keep:
+                continue
+            a.duplicate_of = keep.id
+            keep.related.append({"title": a.title_ko or a.title, "source": a.source, "url": a.url})
+            keep.score = max(keep.score, a.score)  # 여러 매체가 다룬 사건이므로 높은 점수 유지
+            merged += 1
+    return merged
+
+
+def select_top(articles: list[Article], top_n: int, provider: Provider | None = None) -> list[Article]:
+    """같은 사건을 묶은 뒤 카테고리별 상위 top_n을 고른다. 묶기에 실패해도 선별은 그대로 진행."""
+    for a in articles:  # 재평가로 다시 부를 때를 위해 이전 묶음 초기화
+        a.duplicate_of = ""
+        a.related = []
+    if provider and provider.dedupe:
+        pool = top_per_category(articles, DEDUPE_POOL_PER_CATEGORY)
+        try:
+            merged = apply_groups(articles, provider.dedupe(pool))
+            log.info("%s 중복 묶기: 상위 %d건 중 %d건을 같은 사건으로 묶음", provider.name, len(pool), merged)
+        except Exception as exc:  # noqa: BLE001 - 묶기 실패는 치명적이지 않다
+            log.warning("%s 중복 묶기 실패 (%s): %s", provider.name, type(exc).__name__, exc)
+    return top_per_category([a for a in articles if not a.duplicate_of], top_n)
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +302,7 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
 GEMINI_TIMEOUT_MS = 120_000
 MIN_COVERAGE = 0.8  # 배치 기사 중 이 비율 이상 평가해야 성공으로 인정
 GEMINI_TOTAL_BUDGET_S = 300  # 폰 새로고침 대기(8분) 안에 끝나도록
+GEMINI_DEDUPE_BUDGET_S = 150  # 중복 묶기는 랭킹이 끝난 뒤 따로 이만큼 더 쓸 수 있다
 _FLASH_RE = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$")
 
 
@@ -250,16 +332,16 @@ def _resolve_gemini_models(client, preferred: list[str]) -> list[str]:
     return result
 
 
-def _gemini_config(model: str) -> genai_types.GenerateContentConfig:
-    # 기사 채점은 깊은 추론이 필요 없다. 생각을 줄여야 응답이 제한 시간 안에 온다
+def _gemini_config(model: str, system: str, schema: dict) -> genai_types.GenerateContentConfig:
+    # 채점·묶기는 깊은 추론이 필요 없다. 생각을 줄여야 응답이 제한 시간 안에 온다
     if model.startswith("gemini-2"):
         thinking = genai_types.ThinkingConfig(thinking_budget=512)
     else:
         thinking = genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel.LOW)
     return genai_types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=system,
         response_mime_type="application/json",
-        response_json_schema=OUTPUT_SCHEMA,
+        response_json_schema=schema,
         max_output_tokens=32768,
         thinking_config=thinking,
     )
@@ -274,31 +356,30 @@ def gemini_provider(models: list[str]) -> Provider:
         ),
     )
     state: dict = {}
-
     lock = threading.Lock()
 
     def candidates() -> list[str]:
         with lock:
-            return list(_init_candidates())
+            if "models" not in state:
+                state["models"] = _resolve_gemini_models(client, models)
+                state["deadline"] = time.monotonic() + GEMINI_TOTAL_BUDGET_S
+                log.info("Gemini 후보 모델: %s", ", ".join(state["models"]) or "(없음)")
+            return list(state["models"])
 
-    def _init_candidates() -> list[str]:
-        if "models" not in state:
-            state["models"] = _resolve_gemini_models(client, models)
-            state["deadline"] = time.monotonic() + GEMINI_TOTAL_BUDGET_S
-            log.info("Gemini 후보 모델: %s", ", ".join(state["models"]) or "(없음)")
-        return state["models"]
+    def call(label: str, system: str, schema: dict, contents: str, accept, deadline_key: str = "deadline"):
+        """후보 모델을 순서대로 시도. 없음(404)/한도(429)/과부하(5xx)/시간 초과/불완전 응답이면 다음 모델로.
 
-    def rank_batch(batch: list[Article]) -> dict[str, dict]:
-        # 후보 모델을 순서대로 시도. 없음(404)/한도(429)/과부하(5xx)/시간 초과면 다음 모델로
+        accept(parsed)가 (성공 여부, 불완전할 때 보관할 우선순위) 를 돌려준다.
+        """
         last_exc: Exception | None = None
-        best: dict[str, dict] | None = None
+        best, best_rank = None, -1
         for model in candidates():
-            if time.monotonic() > state["deadline"]:
-                raise RuntimeError(f"Gemini 전체 시간 예산({GEMINI_TOTAL_BUDGET_S}초) 초과")
+            if time.monotonic() > state[deadline_key]:
+                raise RuntimeError(f"Gemini 시간 예산 초과 ({label})")
             started = time.monotonic()
             try:
                 resp = client.models.generate_content(
-                    model=model, contents=_format_batch(batch), config=_gemini_config(model)
+                    model=model, contents=contents, config=_gemini_config(model, system, schema)
                 )
             except genai_errors.ClientError as exc:
                 if exc.code in (401, 403) or (exc.code == 400 and "API key" in str(exc)):
@@ -316,33 +397,54 @@ def gemini_provider(models: list[str]) -> Provider:
                     raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
                 usage = getattr(resp, "usage_metadata", None)
                 log.info(
-                    "Gemini %s: %d건 처리 (%.0f초, 토큰 입력 %s / 출력 %s / 생각 %s)",
-                    model, len(batch), time.monotonic() - started,
+                    "Gemini %s: %s (%.0f초, 토큰 입력 %s / 출력 %s / 생각 %s)",
+                    model, label, time.monotonic() - started,
                     getattr(usage, "prompt_token_count", "?"),
                     getattr(usage, "candidates_token_count", "?"),
                     getattr(usage, "thoughts_token_count", "?"),
                 )
-                items = _parse_items(resp.text)
-                covered = len(items.keys() & {a.id for a in batch})
-                if covered >= len(batch) * MIN_COVERAGE:
-                    return items
+                parsed = json.loads(resp.text)
+                ok, rank_value = accept(parsed)
+                if ok:
+                    return parsed
                 # 가벼운 모델은 기사를 빠뜨리기도 한다. 다른 모델로 다시 시도하되 결과는 보관
-                if best is None or len(items) > len(best):
-                    best = items
-                last_exc = RuntimeError(f"응답 누락 ({covered}/{len(batch)}건만 평가)")
+                if rank_value > best_rank:
+                    best, best_rank = parsed, rank_value
+                last_exc = RuntimeError("응답 불완전")
             code = getattr(last_exc, "code", None) or str(last_exc)
             log.warning("Gemini %s 실패 (%s, %.0f초), 다음 모델 시도", model, code, time.monotonic() - started)
-            # 없는 모델은 제외, 일시 실패한 모델은 다음 배치에서 뒤로 미룬다
+            # 없는 모델은 제외, 일시 실패한 모델은 다음 요청에서 뒤로 미룬다
             with lock:  # 배치가 병렬로 돌므로 후보 목록 수정은 잠금 안에서
                 if model in state["models"]:
                     state["models"].remove(model)
                     if code != 404:
                         state["models"].append(model)
-        if best:
+        if best is not None:
             return best
         raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
 
-    return Provider(name="gemini", batch_size=25, rank_batch=rank_batch, concurrency=3)
+    def rank_batch(batch: list[Article]) -> dict[str, dict]:
+        ids = {a.id for a in batch}
+
+        def accept(parsed):
+            covered = len({i["id"] for i in parsed["items"]} & ids)
+            if covered < len(batch) * MIN_COVERAGE:
+                log.warning("Gemini 응답 누락: %d/%d건만 평가", covered, len(batch))
+            return covered >= len(batch) * MIN_COVERAGE, covered
+
+        parsed = call(f"{len(batch)}건 평가", SYSTEM_PROMPT, OUTPUT_SCHEMA, _format_batch(batch), accept)
+        return {item["id"]: item for item in parsed["items"]}
+
+    def dedupe(pool: list[Article]) -> list[dict]:
+        candidates()
+        state["dedupe_deadline"] = time.monotonic() + GEMINI_DEDUPE_BUDGET_S
+        parsed = call(
+            f"{len(pool)}건 중복 묶기", DEDUPE_PROMPT, DEDUPE_SCHEMA, _format_dedupe(pool),
+            lambda p: (True, 0), deadline_key="dedupe_deadline",
+        )
+        return parsed["groups"]
+
+    return Provider(name="gemini", batch_size=25, rank_batch=rank_batch, concurrency=3, dedupe=dedupe)
 
 
 # ---------------------------------------------------------------------------
@@ -351,19 +453,19 @@ def gemini_provider(models: list[str]) -> Provider:
 def claude_provider(model: str) -> Provider:
     client = anthropic.Anthropic()
 
-    def rank_batch(batch: list[Article]) -> dict[str, dict]:
+    def call(system: str, schema: dict, content: str) -> dict:
         try:
             response = client.beta.messages.create(
                 model=model,
                 max_tokens=16000,
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
-                system=SYSTEM_PROMPT,
+                system=system,
                 output_config={
                     "effort": "medium",
-                    "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
+                    "format": {"type": "json_schema", "schema": schema},
                 },
-                messages=[{"role": "user", "content": _format_batch(batch)}],
+                messages=[{"role": "user", "content": content}],
             )
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
             raise FatalProviderError("Claude 인증 실패 - ANTHROPIC_API_KEY를 확인하세요") from exc
@@ -371,10 +473,15 @@ def claude_provider(model: str) -> Provider:
             raise RuntimeError(f"Claude가 요청을 거절했습니다: {response.stop_details}")
         if response.stop_reason == "max_tokens":
             raise RuntimeError("응답이 max_tokens에서 잘렸습니다")
-        text = next(b.text for b in response.content if b.type == "text")
-        return _parse_items(text)
+        return json.loads(next(b.text for b in response.content if b.type == "text"))
 
-    return Provider(name="claude", batch_size=60, rank_batch=rank_batch)
+    def rank_batch(batch: list[Article]) -> dict[str, dict]:
+        return {item["id"]: item for item in call(SYSTEM_PROMPT, OUTPUT_SCHEMA, _format_batch(batch))["items"]}
+
+    def dedupe(pool: list[Article]) -> list[dict]:
+        return call(DEDUPE_PROMPT, DEDUPE_SCHEMA, _format_dedupe(pool))["groups"]
+
+    return Provider(name="claude", batch_size=60, rank_batch=rank_batch, dedupe=dedupe)
 
 
 # ---------------------------------------------------------------------------

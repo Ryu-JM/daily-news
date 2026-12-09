@@ -92,6 +92,9 @@ h1 { font-size: 1.25rem; margin: 0; }
 
 .card-title { font-size: 1.02rem; line-height: 1.4; margin: 0; }
 .card-orig { font-size: .76rem; line-height: 1.4; color: var(--muted); margin: -4px 0 0; overflow-wrap: anywhere; }
+.card-reason { font-size: .82rem; line-height: 1.45; margin: 0; padding: 6px 10px; border-radius: 8px; background: var(--bg); color: var(--text); }
+.card-related { font-size: .76rem; margin: 0; color: var(--muted); }
+.card-reason[hidden], .card-related[hidden] { display: none; }
 .card-summary { font-size: .88rem; line-height: 1.5; color: var(--muted); margin: 0; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tags span { font-size: .72rem; padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }

@@ -110,6 +110,22 @@ function render() {
       }
     }
     node.querySelector(".card-summary").textContent = a.summary || a.snippet || "";
+
+    // 선정 이유: LLM이 평가한 기사만 (키워드 점수 기사는 이유가 의미 없음)
+    const llmScored = a.scored_by ? a.scored_by !== "keywords" : !/^(키워드|최신 기사)/.test(a.reason || "");
+    if (llmScored && a.reason) {
+      const reason = node.querySelector(".card-reason");
+      reason.textContent = `💡 ${a.reason}`;
+      reason.hidden = false;
+    }
+
+    // 같은 사건을 다룬 다른 매체 기사
+    if (a.related && a.related.length) {
+      const sources = [...new Set(a.related.map((r) => r.source))].join(", ");
+      const related = node.querySelector(".card-related");
+      related.textContent = `같은 소식 ${a.related.length}건 더 · ${sources}`;
+      related.hidden = false;
+    }
     const tags = node.querySelector(".tags");
     for (const t of a.tags || []) {
       const s = document.createElement("span");
