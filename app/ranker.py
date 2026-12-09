@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 import anthropic
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
@@ -189,7 +190,8 @@ def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) 
 # ---------------------------------------------------------------------------
 # Gemini (무료 티어)
 # ---------------------------------------------------------------------------
-GEMINI_TIMEOUT_MS = 90_000
+GEMINI_TIMEOUT_MS = 120_000
+GEMINI_TOTAL_BUDGET_S = 300  # 폰 새로고침 대기(8분) 안에 끝나도록
 _FLASH_RE = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?$")
 
 
@@ -218,56 +220,74 @@ def _resolve_gemini_models(client, preferred: list[str]) -> list[str]:
     return result
 
 
-def gemini_provider(models: list[str]) -> Provider:
-    client = genai.Client(
-        api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
-        # 요청이 무한정 걸리지 않도록 90초 제한, SDK 자체 재시도는 끄고 모델 전환으로 대응
-        http_options=genai_types.HttpOptions(
-            timeout=GEMINI_TIMEOUT_MS, retry_options=genai_types.HttpRetryOptions(attempts=1)
-        ),
-    )
-    config = genai_types.GenerateContentConfig(
+def _gemini_config(model: str) -> genai_types.GenerateContentConfig:
+    # 기사 채점은 깊은 추론이 필요 없다. 생각을 줄여야 응답이 제한 시간 안에 온다
+    if model.startswith("gemini-2"):
+        thinking = genai_types.ThinkingConfig(thinking_budget=512)
+    else:
+        thinking = genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel.LOW)
+    return genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         response_mime_type="application/json",
         response_json_schema=OUTPUT_SCHEMA,
         max_output_tokens=32768,
+        thinking_config=thinking,
     )
 
-    state: dict[str, list[str]] = {}
+
+def gemini_provider(models: list[str]) -> Provider:
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+        # 요청당 시간 제한, SDK 자체 재시도는 끄고 모델 전환으로 대응
+        http_options=genai_types.HttpOptions(
+            timeout=GEMINI_TIMEOUT_MS, retry_options=genai_types.HttpRetryOptions(attempts=1)
+        ),
+    )
+    state: dict = {}
 
     def candidates() -> list[str]:
         if "models" not in state:
             state["models"] = _resolve_gemini_models(client, models)
+            state["deadline"] = time.monotonic() + GEMINI_TOTAL_BUDGET_S
             log.info("Gemini 후보 모델: %s", ", ".join(state["models"]) or "(없음)")
         return state["models"]
 
     def rank_batch(batch: list[Article]) -> dict[str, dict]:
-        # 후보 모델을 순서대로 시도: 모델이 없거나(404) 무료 한도 초과(429)면 다음 모델로
+        # 후보 모델을 순서대로 시도. 없음(404)/한도(429)/과부하(5xx)/시간 초과면 다음 모델로
         last_exc: Exception | None = None
         for model in list(candidates()):
+            if time.monotonic() > state["deadline"]:
+                raise RuntimeError(f"Gemini 전체 시간 예산({GEMINI_TOTAL_BUDGET_S}초) 초과")
             started = time.monotonic()
             try:
-                resp = client.models.generate_content(model=model, contents=_format_batch(batch), config=config)
+                resp = client.models.generate_content(
+                    model=model, contents=_format_batch(batch), config=_gemini_config(model)
+                )
             except genai_errors.ClientError as exc:
                 if exc.code in (401, 403) or (exc.code == 400 and "API key" in str(exc)):
                     raise FatalProviderError(f"Gemini 인증 실패 - GEMINI_API_KEY를 확인하세요 ({exc.code})") from exc
-                if exc.code in (404, 429):
-                    log.warning("Gemini %s 사용 불가 (%s), 다음 모델 시도", model, exc.code)
-                    if exc.code == 404:  # 없는 모델은 다음 배치에서 다시 시도하지 않음
-                        state["models"].remove(model)
-                    last_exc = exc
-                    continue
-                raise
-            finish = resp.candidates[0].finish_reason if resp.candidates else None
-            if not resp.text:
-                raise RuntimeError(f"Gemini 빈 응답 (finish_reason={finish})")
-            if finish == genai_types.FinishReason.MAX_TOKENS:
-                raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
-            log.info("Gemini %s: %d건 처리 (%.0f초)", model, len(batch), time.monotonic() - started)
-            return _parse_items(resp.text)
+                if exc.code not in (404, 429):
+                    raise
+                last_exc = exc
+            except (genai_errors.ServerError, httpx.TimeoutException) as exc:
+                last_exc = exc
+            else:
+                finish = resp.candidates[0].finish_reason if resp.candidates else None
+                if not resp.text:
+                    raise RuntimeError(f"Gemini 빈 응답 (finish_reason={finish})")
+                if finish == genai_types.FinishReason.MAX_TOKENS:
+                    raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
+                log.info("Gemini %s: %d건 처리 (%.0f초)", model, len(batch), time.monotonic() - started)
+                return _parse_items(resp.text)
+            code = getattr(last_exc, "code", None) or type(last_exc).__name__
+            log.warning("Gemini %s 실패 (%s, %.0f초), 다음 모델 시도", model, code, time.monotonic() - started)
+            # 없는 모델은 제외, 일시 실패한 모델은 다음 배치에서 뒤로 미룬다
+            state["models"].remove(model)
+            if code != 404:
+                state["models"].append(model)
         raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
 
-    return Provider(name="gemini", batch_size=100, rank_batch=rank_batch)
+    return Provider(name="gemini", batch_size=50, rank_batch=rank_batch)
 
 
 # ---------------------------------------------------------------------------

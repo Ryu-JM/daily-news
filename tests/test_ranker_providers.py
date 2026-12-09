@@ -130,3 +130,21 @@ def test_gemini_auto_discovers_flash_models(monkeypatch):
     result = provider.rank_batch(batch)
     assert models.tried == ["gemini-3.0-flash", "gemini-2.5-flash"]
     assert set(result) == {a.id for a in batch}
+
+
+def test_gemini_server_error_falls_through_and_demotes(monkeypatch):
+    batch = make_articles(1)
+    payload = '{"items": [{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}]}' % batch[0].id
+    models = patch_client(monkeypatch, {"a": 0, "b": fake_response(payload)})
+
+    def generate_content(model, contents, config):
+        models.tried.append(model)
+        if model == "a":
+            raise genai_errors.ServerError(503, {"error": {"code": 503, "message": "busy", "status": "UNAVAILABLE"}})
+        return fake_response(payload)
+
+    models.generate_content = generate_content
+    provider = ranker.gemini_provider(["a", "b"])
+    provider.rank_batch(batch)
+    provider.rank_batch(batch)
+    assert models.tried == ["a", "b", "b"]  # 두 번째 배치는 과부하였던 a를 뒤로 미룸
