@@ -117,8 +117,8 @@ def test_gemini_auto_discovers_flash_models(monkeypatch):
         '{"id": "%s", "score": 5, "summary": "s", "reason": "r", "tags": []}' % a.id for a in batch
     )
     models = patch_client(monkeypatch, {
-        "gemini-3.0-flash": 429,
-        "gemini-2.5-flash": fake_response(payload),
+        "gemini-3.0-flash-lite": 429,
+        "gemini-3.0-flash": fake_response(payload),
     })
     listed = ["gemini-2.5-flash", "gemini-3.0-flash-lite", "gemini-3.0-flash", "gemini-3.0-pro",
               "gemini-3.0-flash-preview-09", "text-embedding-004"]
@@ -129,7 +129,7 @@ def test_gemini_auto_discovers_flash_models(monkeypatch):
     ]
     provider = ranker.gemini_provider(["gemini-flash-latest"])  # 존재하지 않는 설정 모델
     result = provider.rank_batch(batch)
-    assert models.tried == ["gemini-3.0-flash", "gemini-2.5-flash"]
+    assert models.tried == ["gemini-3.0-flash-lite", "gemini-3.0-flash"]  # Lite 먼저
     assert set(result) == {a.id for a in batch}
 
 

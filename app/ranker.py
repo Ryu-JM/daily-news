@@ -11,7 +11,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
@@ -135,6 +137,7 @@ class Provider:
     name: str  # news.json의 method 값 ("gemini" / "claude")
     batch_size: int  # 한 요청에 보낼 기사 수
     rank_batch: Callable[[list[Article]], dict[str, dict]]
+    concurrency: int = 1  # 동시에 보낼 배치 수
 
 
 def _format_batch(articles: list[Article]) -> str:
@@ -162,15 +165,19 @@ def _parse_items(text: str) -> dict[str, dict]:
 def rank_with_provider(articles: list[Article], top_n: int, provider: Provider) -> list[Article] | None:
     """LLM으로 랭킹. 한 배치도 성공하지 못하면 None."""
     results: dict[str, dict] = {}
-    for i in range(0, len(articles), provider.batch_size):
-        batch = articles[i : i + provider.batch_size]
-        try:
-            results.update(provider.rank_batch(batch))
-        except FatalProviderError as exc:
-            log.error("%s: %s", provider.name, exc)
-            break
-        except Exception as exc:  # 배치 하나의 실패는 그 배치만 키워드로 대체
-            log.error("%s 배치 %d 실패 (%s): %s", provider.name, i // provider.batch_size + 1, type(exc).__name__, exc)
+    batches = [articles[i : i + provider.batch_size] for i in range(0, len(articles), provider.batch_size)]
+    with ThreadPoolExecutor(max_workers=provider.concurrency) as pool:
+        futures = [pool.submit(provider.rank_batch, b) for b in batches]
+        for n, fut in enumerate(futures, 1):
+            try:
+                results.update(fut.result())
+            except FatalProviderError as exc:
+                log.error("%s: %s", provider.name, exc)
+                for f in futures:
+                    f.cancel()
+                break
+            except Exception as exc:  # 배치 하나의 실패는 그 배치만 키워드로 대체
+                log.error("%s 배치 %d 실패 (%s): %s", provider.name, n, type(exc).__name__, exc)
     if not results:
         return None
     missing = 0
@@ -217,7 +224,8 @@ def _resolve_gemini_models(client, preferred: list[str]) -> list[str]:
 
     def flash_order(name: str):
         mt = _FLASH_RE.match(name)
-        return (bool(mt.group(2)), -float(mt.group(1)))  # 일반 Flash 먼저, 최신 버전 먼저
+        # Flash-Lite 먼저(빠르고 무료 일일 한도가 큼), 그다음 최신 버전 순
+        return (not mt.group(2), -float(mt.group(1)))
 
     auto = sorted((m for m in available if _FLASH_RE.match(m)), key=flash_order)
     result = [m for m in preferred if m in available]
@@ -250,7 +258,13 @@ def gemini_provider(models: list[str]) -> Provider:
     )
     state: dict = {}
 
+    lock = threading.Lock()
+
     def candidates() -> list[str]:
+        with lock:
+            return list(_init_candidates())
+
+    def _init_candidates() -> list[str]:
         if "models" not in state:
             state["models"] = _resolve_gemini_models(client, models)
             state["deadline"] = time.monotonic() + GEMINI_TOTAL_BUDGET_S
@@ -260,7 +274,7 @@ def gemini_provider(models: list[str]) -> Provider:
     def rank_batch(batch: list[Article]) -> dict[str, dict]:
         # 후보 모델을 순서대로 시도. 없음(404)/한도(429)/과부하(5xx)/시간 초과면 다음 모델로
         last_exc: Exception | None = None
-        for model in list(candidates()):
+        for model in candidates():
             if time.monotonic() > state["deadline"]:
                 raise RuntimeError(f"Gemini 전체 시간 예산({GEMINI_TOTAL_BUDGET_S}초) 초과")
             started = time.monotonic()
@@ -282,17 +296,26 @@ def gemini_provider(models: list[str]) -> Provider:
                     raise RuntimeError(f"Gemini 빈 응답 (finish_reason={finish})")
                 if finish == genai_types.FinishReason.MAX_TOKENS:
                     raise RuntimeError("Gemini 응답이 max_output_tokens에서 잘렸습니다")
-                log.info("Gemini %s: %d건 처리 (%.0f초)", model, len(batch), time.monotonic() - started)
+                usage = getattr(resp, "usage_metadata", None)
+                log.info(
+                    "Gemini %s: %d건 처리 (%.0f초, 토큰 입력 %s / 출력 %s / 생각 %s)",
+                    model, len(batch), time.monotonic() - started,
+                    getattr(usage, "prompt_token_count", "?"),
+                    getattr(usage, "candidates_token_count", "?"),
+                    getattr(usage, "thoughts_token_count", "?"),
+                )
                 return _parse_items(resp.text)
             code = getattr(last_exc, "code", None) or type(last_exc).__name__
             log.warning("Gemini %s 실패 (%s, %.0f초), 다음 모델 시도", model, code, time.monotonic() - started)
             # 없는 모델은 제외, 일시 실패한 모델은 다음 배치에서 뒤로 미룬다
-            state["models"].remove(model)
-            if code != 404:
-                state["models"].append(model)
+            with lock:  # 배치가 병렬로 돌므로 후보 목록 수정은 잠금 안에서
+                if model in state["models"]:
+                    state["models"].remove(model)
+                    if code != 404:
+                        state["models"].append(model)
         raise RuntimeError(f"사용 가능한 Gemini 모델 없음: {last_exc}")
 
-    return Provider(name="gemini", batch_size=50, rank_batch=rank_batch)
+    return Provider(name="gemini", batch_size=50, rank_batch=rank_batch, concurrency=3)
 
 
 # ---------------------------------------------------------------------------
