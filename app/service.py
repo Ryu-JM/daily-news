@@ -4,13 +4,28 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from .config import Settings, load_feeds
 from .fetcher import Article, fetch_all
 from .ranker import rank, rank_with_provider, select_provider, select_top
 
 log = logging.getLogger(__name__)
+
+# 예약 시각보다 조금 일찍 수집한 것도 "오늘 수집"으로 본다 (Actions는 07:40에 돌고 설정은 08:00)
+STALE_GRACE = timedelta(hours=1)
+
+
+def is_stale(data: dict | None, settings: Settings, now: datetime | None = None) -> bool:
+    """오늘 아침 예약 수집이 빠졌으면 True (PC가 꺼져 있었거나 GitHub가 예약 실행을 건너뛴 경우)."""
+    if not data or not data.get("fetched_at"):
+        return True
+    tz = ZoneInfo(settings.timezone)
+    now = (now or datetime.now(tz)).astimezone(tz)
+    today_run = now.replace(hour=settings.daily_hour, minute=settings.daily_minute, second=0, microsecond=0)
+    last = datetime.fromisoformat(data["fetched_at"]).astimezone(tz)
+    return now >= today_run and last < today_run - STALE_GRACE
 
 
 class NewsService:

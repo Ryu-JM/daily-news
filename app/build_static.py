@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .config import ROOT, load_settings
-from .service import NewsService
+from .service import NewsService, is_stale
 
 SITE = ROOT / "site"
 WORKFLOW_FILE = "news.yml"
@@ -74,7 +74,13 @@ def build(skip_fetch: bool = False, rescore: bool = False) -> None:
     settings = load_settings()
     service = NewsService(settings)
     if rescore:
-        if not download_published(service) or service.rescore() == 0:
+        published = download_published(service)
+        if published and is_stale(service.load(), settings):
+            # GitHub가 아침 예약 실행을 건너뛰는 경우가 있다. 그러면 재평가 대신 전체 수집으로 보완
+            log.warning("오늘 아침 수집이 없어 재평가 대신 전체 수집을 합니다")
+            rescore = False
+    if rescore:
+        if not published or service.rescore() == 0:
             print("재평가할 기사가 없거나 바뀐 것이 없어 배포를 건너뜁니다")
             set_output("changed", "false")
             return

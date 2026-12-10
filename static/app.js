@@ -160,36 +160,73 @@ async function fetchNews() {
   return res.json();
 }
 
+const LAST_KEY = "last-news"; // 마지막으로 받은 news.json - 앱을 열자마자 보여주고, 연결 실패 시에도 유지
+const RETRY_DELAYS = [2000, 5000, 15000, 30000];
+let retryCount = 0;
+let retryTimer = null;
+
+function showData(data) {
+  state.articles = data.articles || [];
+  const method = { gemini: "Gemini 선별", claude: "Claude 선별", keywords: "키워드 선별" }[data.method] || "";
+  const failed = Object.keys(data.feed_errors || {}).length;
+  metaEl.textContent = [
+    `업데이트 ${formatDateTime(data.fetched_at)}`,
+    method,
+    data.next_run ? `다음 자동 수집 ${formatDateTime(data.next_run)}` : "",
+    failed ? `피드 ${failed}개 실패` : "",
+    data.last_error ? `오류: ${data.last_error}` : "",
+  ].filter(Boolean).join(" · ");
+  render();
+}
+
+function onLoadFailed(error) {
+  console.warn("뉴스 불러오기 실패", error);
+  if (staticRefresh) return schedulePoll(); // 새로고침 대기 중이면 계속 폴링
+  const hasData = state.articles.length > 0;
+  const willRetry = retryCount < RETRY_DELAYS.length;
+  if (willRetry) retryTimer = setTimeout(load, RETRY_DELAYS[retryCount++]);
+  const status = willRetry ? "다시 연결하는 중…" : "인터넷 연결을 확인한 뒤 앱을 다시 열어 주세요";
+  metaEl.textContent = hasData ? `연결이 불안정해 저장된 뉴스를 보여주는 중 · ${status}` : `뉴스를 불러오지 못했어요 · ${status}`;
+  setRunning(false);
+}
+
 async function load() {
+  clearTimeout(retryTimer);
+  let data;
   try {
-    const data = await fetchNews();
-    lastFetchedAt = data.fetched_at;
-    if (staticRefresh) {
-      if (data.fetched_at !== staticRefresh.since) {
-        staticRefresh = null;
-      } else if (Date.now() > staticRefresh.deadline) {
-        staticRefresh = null;
-        alert("아직 새 결과가 반영되지 않았어요. GitHub Actions 실행 상태를 확인해 주세요.");
-      } else {
-        data.running = true;
-      }
-    }
-    state.articles = data.articles || [];
-    const method = { gemini: "Gemini 선별", claude: "Claude 선별", keywords: "키워드 선별" }[data.method] || "";
-    const failed = Object.keys(data.feed_errors || {}).length;
-    metaEl.textContent = [
-      `업데이트 ${formatDateTime(data.fetched_at)}`,
-      method,
-      data.next_run ? `다음 자동 수집 ${formatDateTime(data.next_run)}` : "",
-      failed ? `피드 ${failed}개 실패` : "",
-      data.last_error ? `오류: ${data.last_error}` : "",
-    ].filter(Boolean).join(" · ");
-    setRunning(data.running);
-    render();
-    if (data.running) schedulePoll();
+    data = await fetchNews();
   } catch (e) {
-    metaEl.textContent = "서버에 연결할 수 없습니다.";
-    setRunning(false);
+    return onLoadFailed(e);
+  }
+  retryCount = 0;
+  lastFetchedAt = data.fetched_at;
+  if (staticRefresh) {
+    if (data.fetched_at !== staticRefresh.since) {
+      staticRefresh = null;
+    } else if (Date.now() > staticRefresh.deadline) {
+      staticRefresh = null;
+      alert("아직 새 결과가 반영되지 않았어요. GitHub Actions 실행 상태를 확인해 주세요.");
+    } else {
+      data.running = true;
+    }
+  }
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify(data));
+  } catch {
+    // 저장 공간이 부족해도 화면 표시는 계속
+  }
+  setRunning(data.running);
+  showData(data);
+  if (data.running) schedulePoll();
+}
+
+// 앱을 열자마자 마지막으로 받은 뉴스를 먼저 보여준다 (네트워크 응답 전, 오프라인일 때도)
+function showCached() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(LAST_KEY) || "null");
+    if (cached) showData(cached);
+  } catch {
+    localStorage.removeItem(LAST_KEY);
   }
 }
 
@@ -271,6 +308,7 @@ document.querySelectorAll(".tab").forEach((tab) =>
 // 앱을 다시 열었을 때(백그라운드 → 포그라운드) 최신 데이터로 갱신
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") saveStarred();
+showCached();
 load();
 });
 

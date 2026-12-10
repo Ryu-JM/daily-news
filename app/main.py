@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import uvicorn
@@ -17,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import ROOT, has_claude_credentials, has_gemini_credentials, load_settings
-from .service import NewsService
+from .service import NewsService, is_stale
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("news")
@@ -29,14 +28,7 @@ scheduler = BackgroundScheduler(timezone=ZoneInfo(settings.timezone))
 
 def _is_stale() -> bool:
     """오늘 아침 예약 시각 이후에 수집한 적이 없으면 True (PC가 꺼져 있었던 경우 보완)."""
-    data = service.load()
-    if not data:
-        return True
-    tz = ZoneInfo(settings.timezone)
-    now = datetime.now(tz)
-    today_run = now.replace(hour=settings.daily_hour, minute=settings.daily_minute, second=0, microsecond=0)
-    last = datetime.fromisoformat(data["fetched_at"]).astimezone(tz)
-    return now >= today_run and last < today_run
+    return is_stale(service.load(), settings)
 
 
 @asynccontextmanager
