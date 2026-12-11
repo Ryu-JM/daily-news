@@ -14,8 +14,9 @@
 
 ## 배포 (서버 없음, 실사용 경로)
 - 저장소 `Ryu-JM/daily-news` (공개) → https://ryu-jm.github.io/daily-news/
-- `.github/workflows/news.yml`: 매일 22:40 UTC(07:40 KST) + `workflow_dispatch` → 테스트 → `python -m app.build_static` → Pages 배포
-- 재평가: 08:20~22:20 KST 2시간마다 `build_static --rescore`가 배포된 `candidates.json`에서 `scored_by == "keywords"`인 기사만 LLM으로 다시 평가. 바뀐 게 없으면 배포 생략(`changed=false`). 수동: `gh workflow run news.yml -f rescore=true`
+- `.github/workflows/news.yml`: `workflow_dispatch`(폰 새로고침)는 항상 전체 수집 → 테스트 → `python -m app.build_static` → Pages 배포
+- 예약 실행: GitHub cron은 자주 건너뛰거나 몇 시간씩 늦는다(실측). 그래서 07:10/07:40/08:05 KST + 09:20~23:20 매시에 걸어 두고, 모두 `build_static --rescore`로 돈다: 오늘 07:00 KST 이후 수집이 없으면(`is_stale`) 전체 수집, 있으면 `candidates.json`에서 `scored_by == "keywords"`인 기사만 재평가, 할 게 없으면 배포 생략(`changed=false`). 수동 재평가: `gh workflow run news.yml -f rescore=true`
+- 앱 보완: 폰에서 열었을 때 오늘 07시 이후 데이터가 없으면 저장된 토큰으로 워크플로를 자동 dispatch (20분에 한 번만)
 - `app/build_static.py`가 `site/`에 정적 사이트 생성, `index.html`의 `window.NEWS_CONFIG`를 static 모드로 치환
 - static 모드에서 새로고침 버튼은 폰에 저장된 GitHub fine-grained 토큰으로 워크플로를 dispatch하고 `news.json`의 `fetched_at` 변경을 폴링
 - LLM 키는 저장소 Secret `GEMINI_API_KEY`(우선) / `ANTHROPIC_API_KEY`. 모델 변경은 저장소 Variable `GEMINI_MODEL`(쉼표 구분). 둘 다 없으면 키워드 폴백

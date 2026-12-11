@@ -76,7 +76,8 @@ def build(skip_fetch: bool = False, rescore: bool = False) -> None:
     if rescore:
         published = download_published(service)
         if published and is_stale(service.load(), settings):
-            # GitHub가 아침 예약 실행을 건너뛰는 경우가 있다. 그러면 재평가 대신 전체 수집으로 보완
+            # 예약 실행은 모두 --rescore로 돈다. 오늘 아침 수집이 아직 없으면 전체 수집
+            # (GitHub가 예약 실행을 자주 건너뛰거나 몇 시간씩 늦추기 때문에 여러 시각에 걸어 둔다)
             log.warning("오늘 아침 수집이 없어 재평가 대신 전체 수집을 합니다")
             rescore = False
     if rescore:

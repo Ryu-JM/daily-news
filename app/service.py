@@ -25,7 +25,8 @@ def is_stale(data: dict | None, settings: Settings, now: datetime | None = None)
     now = (now or datetime.now(tz)).astimezone(tz)
     today_run = now.replace(hour=settings.daily_hour, minute=settings.daily_minute, second=0, microsecond=0)
     last = datetime.fromisoformat(data["fetched_at"]).astimezone(tz)
-    return now >= today_run and last < today_run - STALE_GRACE
+    cutoff = today_run - STALE_GRACE
+    return now >= cutoff and last < cutoff
 
 
 class NewsService:

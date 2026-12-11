@@ -204,8 +204,9 @@ async function load() {
     if (data.fetched_at !== staticRefresh.since) {
       staticRefresh = null;
     } else if (Date.now() > staticRefresh.deadline) {
+      const auto = staticRefresh.auto;
       staticRefresh = null;
-      alert("아직 새 결과가 반영되지 않았어요. GitHub Actions 실행 상태를 확인해 주세요.");
+      if (!auto) alert("아직 새 결과가 반영되지 않았어요. GitHub Actions 실행 상태를 확인해 주세요.");
     } else {
       data.running = true;
     }
@@ -218,6 +219,33 @@ async function load() {
   setRunning(data.running);
   showData(data);
   if (data.running) schedulePoll();
+  else maybeAutoRefresh(data);
+}
+
+// GitHub 예약 실행이 빠지거나 늦는 일이 잦다. 오늘 07시 이후 수집이 없으면 앱을 여는 순간
+// 폰에 저장된 토큰으로 수집을 대신 요청한다 (토큰이 없으면 아무것도 하지 않음)
+const AUTO_KEY = "auto-refresh-at";
+const AUTO_HOUR = 7;
+
+function morningMissing(data) {
+  if (!data || !data.fetched_at) return false;
+  const cutoff = new Date();
+  cutoff.setHours(AUTO_HOUR, 0, 0, 0);
+  return Date.now() >= cutoff.getTime() && new Date(data.fetched_at) < cutoff;
+}
+
+async function maybeAutoRefresh(data) {
+  if (!STATIC || staticRefresh || !morningMissing(data)) return;
+  if (!localStorage.getItem(TOKEN_KEY)) return;
+  const last = Number(localStorage.getItem(AUTO_KEY) || 0);
+  if (Date.now() - last < 20 * 60 * 1000) return; // 최근에 이미 요청했으면 중복 요청하지 않음
+  localStorage.setItem(AUTO_KEY, String(Date.now()));
+  const ok = await dispatchWorkflow({ silent: true }).catch(() => false);
+  if (!ok) return;
+  staticRefresh = { since: data.fetched_at, deadline: Date.now() + 8 * 60 * 1000, auto: true };
+  setRunning(true);
+  metaEl.textContent = "오늘 뉴스가 아직 없어 지금 가져오는 중… 2~5분 걸려요";
+  schedulePoll();
 }
 
 // 앱을 열자마자 마지막으로 받은 뉴스를 먼저 보여준다 (네트워크 응답 전, 오프라인일 때도)
@@ -248,8 +276,8 @@ function getToken() {
   return token && token.trim();
 }
 
-async function dispatchWorkflow() {
-  const token = getToken();
+async function dispatchWorkflow({ silent = false } = {}) {
+  const token = silent ? localStorage.getItem(TOKEN_KEY) : getToken();
   if (!token) return false;
   const res = await fetch(
     `https://api.github.com/repos/${CONFIG.repo}/actions/workflows/${CONFIG.workflow}/dispatches`,
@@ -264,6 +292,7 @@ async function dispatchWorkflow() {
     }
   );
   if (res.status === 204) return true;
+  if (silent) return false; // 자동 요청 실패는 조용히 넘어간다 (수동 새로고침에서 안내)
   if (res.status === 401 || res.status === 403 || res.status === 404) {
     localStorage.removeItem(TOKEN_KEY);
     alert(`토큰이 유효하지 않거나 권한이 없어요 (HTTP ${res.status}). 다시 눌러 새 토큰을 입력하세요.`);
